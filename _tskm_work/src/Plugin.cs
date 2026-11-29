@@ -21,12 +21,15 @@ public class Plugin : BasePlugin
     public static ManualLogSource LogSource;
     public static BattleSessionStore SessionStore;
     public static AsyncJsonlWriter JsonlWriter;
+    public static LocalAdvisorClient AdvisorClient;
 
     public static ConfigEntry<string> CfgOverlayMode;
     public static ConfigEntry<bool> CfgShowEnemies;
     public static ConfigEntry<bool> CfgShiftInstantHide;
     public static ConfigEntry<float> CfgPanelOpacity;
     public static ConfigEntry<bool> CfgCaptureApiSync;
+    public static ConfigEntry<bool> CfgEnableLiveAdvisor;
+    public static ConfigEntry<int> CfgAdvisorPort;
 
     private Harmony _harmony;
 
@@ -45,12 +48,20 @@ public class Plugin : BasePlugin
             "Background opacity of the uGUI overlay panel (0.20 - 0.95).");
         CfgCaptureApiSync = Config.Bind("Capture", "CaptureApiSync", true,
             "Passively record decrypted battle/start, unit/list, warehouse/list, sister/list JSON responses into .jsonl for offline solver calibration.");
+        CfgEnableLiveAdvisor = Config.Bind("Advisor", "EnableLiveAdvisor", false,
+            "Optional read-only live advisor sidecar client (default OFF). Queries 127.0.0.1:<AdvisorPort>/advise asynchronously during command selection; never clicks or modifies game state.");
+        CfgAdvisorPort = Config.Bind("Advisor", "AdvisorPort", LocalAdvisorClient.DefaultPort,
+            "Local loopback TCP port for advisor_server.py (default 28972).");
 
         OverlayUGUI.ShowEnemies = CfgShowEnemies.Value;
 
         string logDir = Path.Combine(Paths.PluginPath, "TskAnalyzer", "logs");
         JsonlWriter = new AsyncJsonlWriter(logDir);
         SessionStore = new BattleSessionStore(BattleRefAllocator.CreateDefault(), JsonlWriter.Enqueue);
+        AdvisorClient = new LocalAdvisorClient(
+            enabled: CfgEnableLiveAdvisor.Value,
+            port: CfgAdvisorPort.Value,
+            onHintReceived: hint => SessionStore?.SetLiveAdvisorHint(hint));
 
         _harmony = new Harmony(BuildInfo.Guid);
         HookBootstrap.InstallAll(_harmony);
@@ -76,6 +87,7 @@ public class Plugin : BasePlugin
     public override bool Unload()
     {
         try { SessionStore?.EndBattle("UNLOAD"); } catch { }
+        try { AdvisorClient?.Dispose(); } catch { }
         try { JsonlWriter?.Dispose(); } catch { }
         try { RuntimeLog.Flush(); } catch { }
         try { _harmony?.UnpatchSelf(); } catch { }

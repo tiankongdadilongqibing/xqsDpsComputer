@@ -70,7 +70,8 @@ public static class HudFormatPolicy
         IReadOnlyList<UnitAggregateStats> unitStats,
         IReadOnlyList<DamageSegmentRecord> recentSegments,
         BattleSummaryInfo summary,
-        IReadOnlyList<string> degradedHooks)
+        IReadOnlyList<string> degradedHooks,
+        string advisorHint = null)
     {
         var rows = new List<HudRow>(32);
         string modeTag = view switch
@@ -132,6 +133,11 @@ public static class HudFormatPolicy
             case HudViewMode.Summary:
                 BuildSummaryView(rows, summary, unitStats);
                 break;
+        }
+
+        if (!string.IsNullOrEmpty(advisorHint))
+        {
+            rows.Add(new HudRow(advisorHint, HudRowTone.Highlight));
         }
 
         return rows;

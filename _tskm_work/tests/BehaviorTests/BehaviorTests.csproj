@@ -27,5 +27,6 @@
     <Compile Include="$(SrcRoot)\Output\JsonText.cs" />
     <Compile Include="$(SrcRoot)\Output\JsonlSerializer.cs" />
     <Compile Include="$(SrcRoot)\Output\AsyncJsonlWriter.cs" />
+    <Compile Include="$(SrcRoot)\Output\LocalAdvisorClient.cs" />
   </ItemGroup>
 </Project>

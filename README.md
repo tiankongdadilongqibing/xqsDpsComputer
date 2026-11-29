@@ -33,11 +33,17 @@
 # 查看已录制的战斗日志
 python tsk_replay.py --list
 
-# 对最近一场战斗进行总力战得分最优解复盘（输出 Markdown + JSON 报告到 BepInEx/plugins/TskAnalyzer/reports/）
+# 对最近一场战斗进行总力战得分最优解复盘（默认 --format all 同时输出 Markdown + JSON + 零外链交互式 HTML 报告到 BepInEx/plugins/TskAnalyzer/reports/）
 python tsk_replay.py --latest
+
+# 指定单个日志并只输出单文件 HTML 双轨时间轴复盘页（含 4 类失误归因与 A-I 乘区展开）
+python tsk_replay.py --input BepInEx/plugins/TskAnalyzer/logs/B-261129-183301-0003.jsonl --format html
 
 # 切换优化目标：最速通关 (fastest_clear) 或最大伤害 (max_damage)，可调束宽 --beam
 python tsk_replay.py --latest --objective fastest_clear --beam 32
+
+# 可选（默认关闭）：启动本地回环只读建议服务（127.0.0.1:28972），在 BepInEx/config/dev.tskanalyzer.cfg 将 EnableLiveAdvisor = true 开启 HUD 底部只读建议行
+python _tskm_work/sim-solver/advisor_server.py
 ```
 
 ---

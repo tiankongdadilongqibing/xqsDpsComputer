@@ -219,7 +219,8 @@ public static class OverlayUGUI
     private static void RenderCurrentRows()
     {
         var (bref, stage, inBattle, snap, stats, recent, summary, degraded) = Plugin.SessionStore.GetUiSnapshot();
-        var rawRows = HudFormatPolicy.BuildRows(View, bref, stage, inBattle, ShowEnemies, snap, stats, recent, summary, degraded);
+        string advisorHint = Plugin.SessionStore.LiveAdvisorHint;
+        var rawRows = HudFormatPolicy.BuildRows(View, bref, stage, inBattle, ShowEnemies, snap, stats, recent, summary, degraded, advisorHint);
 
         // 1. Dynamic background width: expands with text up to ~72% of screen width (e.g. 920px on 1280x720)
         float maxPanelW = Math.Max(MinPanelWidth, Math.Min(Screen.width - 24f, Math.Max(680f, Screen.width * 0.72f)));
@@ -394,7 +395,8 @@ public static class OverlayUGUI
         if (!Visible || shiftHide) return;
 
         var (bref, stage, inBattle, snap, stats, recent, summary, degraded) = Plugin.SessionStore.GetUiSnapshot();
-        var rawRows = HudFormatPolicy.BuildRows(View, bref, stage, inBattle, ShowEnemies, snap, stats, recent, summary, degraded);
+        string advisorHint = Plugin.SessionStore.LiveAdvisorHint;
+        var rawRows = HudFormatPolicy.BuildRows(View, bref, stage, inBattle, ShowEnemies, snap, stats, recent, summary, degraded, advisorHint);
         float maxW = Math.Max(MinPanelWidth, Math.Min(Screen.width - 24f, Screen.width * 0.72f));
         float w = HudFormatPolicy.ComputePanelWidthPx(rawRows, MinPanelWidth, maxW, PxPerCol, Pad);
         int maxCols = Math.Max(30, (int)Math.Floor((w - Pad * 2f - 8f) / PxPerCol));

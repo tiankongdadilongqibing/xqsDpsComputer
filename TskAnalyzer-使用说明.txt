@@ -1,5 +1,5 @@
 ========================================================================
-TskAnalyzer v0.1.0 — 《ティンクルスターナイツ》实时战斗数据 & 战后复盘使用说明
+TskAnalyzer v0.2.0 — 《ティンクルスターナイツ》实时战斗数据 & 战后复盘使用说明
 ========================================================================
 
 【一、安装与首次启动】
@@ -28,6 +28,8 @@ TskAnalyzer v0.1.0 — 《ティンクルスターナイツ》实时战斗数据
   - Overlay/PanelOpacity: 背景透明度（0.20–0.95，默认 0.72）
   - Overlay/ShiftInstantHide: 按住 Shift 瞬隐（默认 true）
   - Capture/CaptureApiSync: 被动记录 battle/start、unit/list、warehouse/list 明文 JSON（默认 true）
+  - Advisor/EnableLiveAdvisor: 可选只读战中建议栏（默认 false 关闭；设为 true 并启动 advisor_server.py 后在指令暂停期异步显示 Top-2 只读建议）
+  - Advisor/AdvisorPort: 本地回环端口（默认 28972，仅绑定 127.0.0.1）
 
 【三、战斗记录落盘与中途重开（リトライ）保护】
 - 每场战斗独立写入：BepInEx\plugins\TskAnalyzer\logs\B-<启动时间>-<序号>.jsonl
@@ -45,14 +47,15 @@ TskAnalyzer v0.1.0 — 《ティンクルスターナイツ》实时战斗数据
   4) 复盘指定场次并测试最速/最慢 CT 抽签边界：
        python tsk_replay.py B-261129-180000-0001 --base-ct min
 
-报告输出位置：BepInEx\plugins\TskAnalyzer\reports\<battle_ref>_<objective>.md（与 .json）
+报告输出位置：BepInEx\plugins\TskAnalyzer\reports\<battle_ref>_<objective>.html / .md / .json（默认 --format all）
 报告包含：
-  - C#/Python 公式对账精度与 HP 残差检查
-  - 实战操作轴 vs 最优解操作轴（结果、结束 CT、总伤害、最大回合伤、Overkill、总力战分提升差值）
-  - 逐决策点分歧清单（具体到第几步、哪一 CT 建议把什么指令改成什么指令）
-  - 最优解完整操作轴
+  - C#/Python 公式对账精度、逐 Tick 校准（L1/L2 分层误差与未建模词条清单）与 HP 残差检查
+  - 4 类高频失误自动归因（EX 溢出、爆发前断 Buff、Unison 队长顺序、1CT 循环断链）与总力战分差量化
+  - 零外链单文件交互式 HTML 双轨时间轴复盘页（点击任意节点展开 A–I 九乘区、Buff 剩余 CT 与 EX 变化）
+  - 实战操作轴 vs 最优解操作轴与最优解完整操作轴
 
 【五、游戏版本热更后的快速自检】
-每次游戏更新后，可运行以下命令在 10 秒内验证全部 17 个 Hook 签名是否仍然匹配：
+每次游戏更新后，可运行以下命令在 10 秒内验证全部 22 个 Hook 签名是否仍然匹配：
   python _tskm_work\tools\symbol_diff.py
+  python _tskm_work\tools\symbol_diff.py --selftest
 若某个 Hook 签名变更，插件启动时会自动隔离降级并在 HUD 顶部用橙色提示具体缺失的 Hook，不会导致游戏崩溃。

@@ -95,6 +95,35 @@ public static class OverlayCore
         if (snap != null)
         {
             Plugin.SessionStore.RecordTickSnapshot(snap, emitJsonl: false);
+            MaybeQueryLiveAdvisor(snap);
+        }
+    }
+
+    private static void MaybeQueryLiveAdvisor(Model.TickSnapshot snap)
+    {
+        var client = Plugin.AdvisorClient;
+        if (client == null || !client.IsEnabled || snap == null) return;
+
+        bool hasArrivedAlly = false;
+        if (snap.Units != null)
+        {
+            for (int i = 0; i < snap.Units.Count; i++)
+            {
+                var u = snap.Units[i];
+                if (u.IsPlayer && !u.IsDead && !u.IsStun && (u.CtPos <= 0 || u.IsArrive))
+                {
+                    hasArrivedAlly = true;
+                    break;
+                }
+            }
+        }
+        bool isSelectPhase = !string.IsNullOrEmpty(snap.Phase) &&
+            (snap.Phase.IndexOf("Command", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             snap.Phase.IndexOf("Select", StringComparison.OrdinalIgnoreCase) >= 0);
+
+        if (hasArrivedAlly || isSelectPhase)
+        {
+            client.TryRequestAdvice(Plugin.SessionStore.CurrentBattleRef, snap);
         }
     }
 }

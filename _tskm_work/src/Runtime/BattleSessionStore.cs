@@ -50,6 +50,7 @@ public sealed class BattleSessionStore
     private int _sisterSkillCount;
     private long _overkillDamage;
     private int _hookAnomalyCount;
+    private string _liveAdvisorHint = "";
     private readonly Dictionary<string, int> _hookHits = new Dictionary<string, int>();
     private Action<string, string> _jsonlSink; // (battleRef, jsonLine)
 
@@ -93,6 +94,22 @@ public sealed class BattleSessionStore
     public int HookAnomalyCount
     {
         get { lock (_lock) return _hookAnomalyCount; }
+    }
+
+    public string LiveAdvisorHint
+    {
+        get { lock (_lock) return _liveAdvisorHint; }
+    }
+
+    public void SetLiveAdvisorHint(string hint)
+    {
+        string normalized = hint ?? "";
+        lock (_lock)
+        {
+            if (_liveAdvisorHint == normalized) return;
+            _liveAdvisorHint = normalized;
+            _version++;
+        }
     }
 
     public void RecordHookAnomaly(string hookName, string detail)
@@ -196,6 +213,7 @@ public sealed class BattleSessionStore
             _sisterSkillCount = 0;
             _overkillDamage = 0;
             _hookAnomalyCount = 0;
+            _liveAdvisorHint = "";
 
             EmitLocked(bref, Output.JsonlSerializer.SerializeBattleStart(info));
             _version++;

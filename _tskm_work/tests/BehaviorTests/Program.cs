@@ -13,7 +13,7 @@ namespace BehaviorTests;
 
 internal static class Program
 {
-    private const int ExpectedCases = 61;
+    private const int ExpectedCases = 64;
 
     private static int _passed;
     private static int _failed;
@@ -759,7 +759,17 @@ internal static class Program
         Case("build.version_matches_directory_build_props", () =>
         {
             True(!string.IsNullOrEmpty(BuildInfo.Version), "BuildInfo.Version must be generated from Directory.Build.props");
-            Eq("0.1.4", BuildInfo.Version, "single source version");
+            string dir = AppContext.BaseDirectory;
+            string propsPath = null;
+            for (int i = 0; i < 8 && !string.IsNullOrEmpty(dir); i++)
+            {
+                string cand = Path.Combine(dir, "_tskm_work", "Directory.Build.props");
+                if (File.Exists(cand)) { propsPath = cand; break; }
+                dir = Directory.GetParent(dir)?.FullName;
+            }
+            True(propsPath != null, "Directory.Build.props must be discoverable");
+            string text = File.ReadAllText(propsPath);
+            True(text.Contains($"<TskVersion>{BuildInfo.Version}</TskVersion>"), $"BuildInfo.Version={BuildInfo.Version} must match Directory.Build.props");
         });
 
         Case("dmg.hook_arg_range_validation_and_anomaly_count", () =>
@@ -903,6 +913,42 @@ internal static class Program
             store.RecordSampledReturnCt(0, 14, 11);
             True(emitted.Any(l => l.Contains("\"command\":\"EnemyDeploy\"") && l.Contains("\"is_player\":false")));
             True(emitted.Any(l => l.Contains("\"command\":\"Attack\"") && l.Contains("\"sampled_base_ct\":[14]") && l.Contains("\"return_ct\":[11]")));
+        });
+
+        Case("advisor.disabled_by_default_makes_zero_requests", () =>
+        {
+            using var client = new LocalAdvisorClient(enabled: false, port: 28972, onHintReceived: _ => { });
+            True(!client.IsEnabled);
+            bool queued = client.TryRequestAdvice("B-adv-0", new TickSnapshot { Ct = 5, Wave = 1 });
+            True(!queued, "disabled advisor client must not queue requests");
+            Eq(0, client.RequestsAttempted);
+        });
+
+        Case("advisor.parses_hint_line_and_handles_offline_silently", () =>
+        {
+            string sample = "{\"status\":\"ok\",\"hint_line\":\"[\\u5efa\\u8bae] EX2(Slot2) -> Unison +18.4%\"}";
+            Eq("[建议] EX2(Slot2) -> Unison +18.4%", LocalAdvisorClient.ExtractHintLine(sample));
+            True(LocalAdvisorClient.ExtractHintLine("{\"status\":\"error\"}") == null);
+
+            // Offline closed port must return null cleanly without throwing
+            string res = LocalAdvisorClient.PostAdviseRaw("{\"ct\":1}", port: 1, timeoutMs: 80);
+            True(res == null, "offline sidecar must silently return null");
+        });
+
+        Case("hud.renders_readonly_advisor_hint_when_present", () =>
+        {
+            var store = new BattleSessionStore(new BattleRefAllocator("advhud"));
+            store.BeginBattle(new BattleStartInfo { StageName = "AdvStage" });
+            int v0 = store.Version;
+            store.SetLiveAdvisorHint("[建议] ATTACK+Carry:EX2 (+18.4%)");
+            True(store.Version > v0, "new advisor hint must bump Version");
+            int v1 = store.Version;
+            store.SetLiveAdvisorHint("[建议] ATTACK+Carry:EX2 (+18.4%)");
+            Eq(v1, store.Version, "identical advisor hint must not bump Version");
+
+            var snap = new TickSnapshot { Ct = 10, MaxCt = 180, Wave = 1 };
+            var rows = HudFormatPolicy.BuildRows(HudViewMode.Timeline, "B-adv-1", "S", true, true, snap, null, null, null, null, store.LiveAdvisorHint);
+            True(rows.Any(r => r.Tone == HudRowTone.Highlight && r.Text.Contains("ATTACK+Carry:EX2")));
         });
     }
 }
