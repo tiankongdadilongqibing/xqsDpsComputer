@@ -13,7 +13,7 @@ namespace BehaviorTests;
 
 internal static class Program
 {
-    private const int ExpectedCases = 59;
+    private const int ExpectedCases = 61;
 
     private static int _passed;
     private static int _failed;
@@ -881,6 +881,28 @@ internal static class Program
                 Eq(mobArr[i].GetInt32(), CtTimelinePolicy.ComputeStunDurationCt(false, i), $"mob stun[{i}]");
                 Eq(bossArr[i].GetInt32(), CtTimelinePolicy.ComputeStunDurationCt(true, i), $"boss stun[{i}]");
             }
+        });
+
+        Case("ct.infer_sampled_base_ct_handles_reduction_and_bounds", () =>
+        {
+            // No reduction: finalReturnCt=13 in [11,15] -> 13
+            Eq(13, CtTimelinePolicy.InferSampledBaseCt(13, 0.0, 11, 15));
+            // 20% CT reduction: base 14 -> floor(14*0.8)=11, so return=11 infers 14 (first match in [11,16])
+            int inferred = CtTimelinePolicy.InferSampledBaseCt(11, 20.0, 11, 16);
+            Eq(11, CtTimelinePolicy.ComputeReturnCt(inferred, 20.0), "inferred base must reproduce return CT");
+            True(inferred >= 11 && inferred <= 16, "inferred base must stay within [minWt,maxWt]");
+        });
+
+        Case("session.enemy_deploy_does_not_corrupt_player_return_ct", () =>
+        {
+            var emitted = new List<string>();
+            var store = new BattleSessionStore(new BattleRefAllocator("edep"), (_, l) => emitted.Add(l));
+            store.BeginBattle(new BattleStartInfo { StageName = "EDep" });
+            store.RecordActionCommit(new ActionCommitRecord { Ct = 5, Wave = 1, IsPlayer = true, CommandKind = "Attack", LeaderSlot = 0, ActorUnitId = 1001, ActorName = "Ally" });
+            store.RecordActionCommit(new ActionCommitRecord { Ct = 5, Wave = 1, IsPlayer = false, CommandKind = "EnemyDeploy", LeaderSlot = 0, ActorUnitId = 9001, ActorName = "Mob", SampledBaseCt = new List<int> { 12 }, ReturnCt = new List<int> { 12 } });
+            store.RecordSampledReturnCt(0, 14, 11);
+            True(emitted.Any(l => l.Contains("\"command\":\"EnemyDeploy\"") && l.Contains("\"is_player\":false")));
+            True(emitted.Any(l => l.Contains("\"command\":\"Attack\"") && l.Contains("\"sampled_base_ct\":[14]") && l.Contains("\"return_ct\":[11]")));
         });
     }
 }

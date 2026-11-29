@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TskAnalyzer Skill Overrides Schema",
+  "description": "Optional incremental overrides layered on top of server-authoritative battle_start skill effects.",
+  "type": "object",
+  "required": ["schema_version", "overrides"],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "overrides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["skill_id"],
+        "properties": {
+          "skill_id": { "type": "integer" },
+          "unit_id": { "type": "integer" },
+          "ex_index": { "type": "integer", "enum": [0, 1, 2] },
+          "name": { "type": "string" },
+          "ex_cost": { "type": "integer", "minimum": 0 },
+          "target_scope": {
+            "type": "string",
+            "enum": ["single", "aoe_all", "aoe_adjacent", "self", "ally_all", "ally_front", "ally_last", "ally_unison"]
+          },
+          "hits": { "type": "integer", "minimum": 1 },
+          "skill_rate_pct": { "type": "number", "minimum": 0 },
+          "pre_effects": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind"],
+              "properties": {
+                "kind": { "type": "string" },
+                "value": { "type": "number" },
+                "duration_ct": { "type": "integer", "minimum": 0 },
+                "target_scope": { "type": "string" },
+                "skill_type": { "type": "integer" }
+              }
+            }
+          },
+          "post_effects": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind"],
+              "properties": {
+                "kind": { "type": "string" },
+                "value": { "type": "number" },
+                "target_scope": { "type": "string" }
+              }
+            }
+          },
+          "notes": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -44,7 +44,33 @@ internal static class GameStateReader
                     info.TimeLimitCt = data.clear_condition_value;
                 }
                 info.PlayerTeamMaxHp = data.player_team_hp;
-                if (data.wave_list != null) info.WaveCount = data.wave_list.Length;
+                if (data.wave_list != null)
+                {
+                    info.WaveCount = data.wave_list.Length;
+                    for (int i = 0; i < data.wave_list.Length; i++)
+                    {
+                        var wl = data.wave_list[i];
+                        if (wl == null) continue;
+                        var wi = new WaveInitialInfo
+                        {
+                            Wave = wl.wave > 0 ? wl.wave : (i + 1),
+                            IsBoss = wl.is_boss != 0,
+                            EnemyTeamHp = wl.enemy_team_hp,
+                            EnemyTeamMaxHp = wl.max_enemy_team_hp > 0 ? wl.max_enemy_team_hp : wl.enemy_team_hp,
+                            EnemyStunGauge = wl.enemy_stun_gauge,
+                        };
+                        if (wl.enemy_team_position_list != null)
+                        {
+                            for (int j = 0; j < wl.enemy_team_position_list.Length; j++)
+                            {
+                                var pos = wl.enemy_team_position_list[j];
+                                if (pos != null && !string.IsNullOrEmpty(pos.unit_key))
+                                    wi.EnemyUnitKeys.Add(pos.unit_key);
+                            }
+                        }
+                        info.Waves.Add(wi);
+                    }
+                }
 
                 int initEx = 0;
                 if (data.player_unit_list != null)
@@ -101,9 +127,11 @@ internal static class GameStateReader
         {
             SlotIndex = slot,
             IsPlayer = isPlayer,
+            UnitKey = e.unit_key ?? "",
             UnitId = e.unit_id,
             Name = !string.IsNullOrEmpty(e.character_name) ? e.character_name : (e.unit_name ?? $"Unit#{e.unit_id}"),
             AttrType = e.attr_type,
+            Camp = e.camp,
             Role = e.role,
             AttackKind = e.attack_type,
             Hp = e.hp,
@@ -117,6 +145,7 @@ internal static class GameStateReader
             Weight = e.weight,
             InitExGauge = e.init_ex_gauge,
             ExGaugeRate = e.ex_gauge_rate,
+            InitSisterGauge = e.init_gauge,
             DownRecoveryTime = e.down_recovery_turn,
         };
 
@@ -148,10 +177,19 @@ internal static class GameStateReader
                                 Value1 = ef.effect_value_1,
                                 Value2 = ef.effect_value_2,
                                 Value3 = ef.effect_value_3,
+                                Value4 = ef.effect_value_4,
+                                Value5 = ef.effect_value_5,
                                 Time = ef.effect_time,
                                 TimeType = ef.effect_time_type,
                                 TargetType = ef.effect_target_type,
                                 TargetValue = ef.effect_target_value,
+                                TargetValue2 = ef.effect_target_value_2,
+                                TargetValue3 = ef.effect_target_value_3,
+                                ApplyType = ef.apply_type,
+                                ApplyRate = ef.apply_rate,
+                                ApplyValue1 = ef.apply_value_1,
+                                ApplyValue2 = ef.apply_value_2,
+                                ApplyValue3 = ef.apply_value_3,
                             });
                         }
                     }

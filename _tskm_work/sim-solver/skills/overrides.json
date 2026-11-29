@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0",
+  "overrides": [
+    {
+      "skill_id": 9990001,
+      "unit_id": 1001,
+      "ex_index": 2,
+      "name": "Example OverRush Burst Override",
+      "ex_cost": 200,
+      "target_scope": "single",
+      "hits": 5,
+      "skill_rate_pct": 180.0,
+      "pre_effects": [
+        {
+          "kind": "over_rush",
+          "value": 300,
+          "duration_ct": 30,
+          "target_scope": "self",
+          "skill_type": 30043
+        }
+      ],
+      "post_effects": [
+        {
+          "kind": "knockback",
+          "value": 6,
+          "target_scope": "single"
+        }
+      ],
+      "notes": "Reference override demonstrating schema compliance; server battle_start skills remain primary SSOT."
+    }
+  ]
+}

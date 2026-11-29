@@ -1,10 +1,11 @@
 """
-Post-battle JSONL reconciler & optimal-strategy replay analyzer ("实战操作轴 vs 最优解操作轴").
-1. Parses a TskAnalyzer .jsonl battle file.
+Post-battle JSONL reconciler, per-tick calibration gate, & optimal-strategy replay analyzer
+("实战操作轴 vs 最优解操作轴").
+1. Parses a TskAnalyzer .jsonl battle file via roster_loader + skill_interpreter.
 2. Reconciles logged damage_segment records against Python A-I mechanics (<0.1% cross-check vs C#).
-3. Runs Beam Search under the same initial state and recorded sampled_base_ct RNG.
-4. Outputs a structured comparison report (Markdown + JSON) highlighting exact turn-by-turn
-   strategy improvements.
+3. Drives engine.py with recorded action_commit & return_ct streams to compute per-tick calibration:
+     total_dmg_rel_err, max_seg_rel_err, ct_mismatch_count, ex_mismatch_count, unmodeled_effects[].
+4. Runs Beam Search under the same initial state and recorded RNG to produce comparative reports.
 """
 
 from __future__ import annotations
@@ -22,16 +23,13 @@ from engine import (
     ActionDecision,
     BattleState,
     apply_player_decision,
-    build_initial_state_from_jsonl,
+    build_state_from_roster,
+    extract_recorded_ct_streams,
     step_until_player_decision,
 )
-from mechanics import (
-    DamageBrackets,
-    EXPECTED_ROLL,
-    compute_damage,
-    compute_total_war_max_dmg_score,
-    compute_total_war_overkill_score,
-)
+from mechanics import DamageBrackets, EXPECTED_ROLL
+from roster_loader import load_roster_from_events
+from skill_interpreter import audit_skill_effects
 
 
 def load_jsonl(path: str) -> List[dict]:
@@ -59,6 +57,7 @@ def reconcile_logged_segments(events: List[dict]) -> dict:
     exact = 0
     approx = 0
     unexplained = 0
+    first_drift_seg: Optional[dict] = None
 
     for seg in segs:
         atk = float(seg.get("battle_atk", 0) or 0)
@@ -91,6 +90,16 @@ def reconcile_logged_segments(events: List[dict]) -> dict:
             approx += 1
         else:
             unexplained += 1
+            if first_drift_seg is None:
+                first_drift_seg = {
+                    "ct": int(seg.get("ct", 0)),
+                    "attacker": seg.get("attacker", ""),
+                    "hit_kind": seg.get("hit_kind", ""),
+                    "observed_dmg": dmg,
+                    "theory_dmg": round(py_theory, 1),
+                    "rel_err": round(obs_err, 4),
+                    "brackets": br,
+                }
 
     rec_cs = (summary or {}).get("reconcile", {})
     return {
@@ -103,13 +112,16 @@ def reconcile_logged_segments(events: List[dict]) -> dict:
         "max_obs_rel_err": max_obs_err,
         "cs_residual_hp": int(rec_cs.get("residual_hp", 0) or 0),
         "cs_enemy_hp_drop": int(rec_cs.get("enemy_hp_drop", 0) or 0),
+        "first_drift_segment": first_drift_seg,
     }
 
 
 def extract_actual_decisions(events: List[dict]) -> List[ActionDecision]:
-    """Fold raw action_commit events (SelectCommand + UseExSkill) into per-CT ActionDecision items."""
-    commits = [e for e in events if e.get("type") == "action_commit"]
-    # Deduplicate updated seq entries (OnDeployNote emits updated action_commit with sampled_base_ct)
+    """Fold raw player action_commit events (SelectCommand + UseExSkill) into per-CT ActionDecision items."""
+    commits = [
+        e for e in events
+        if e.get("type") == "action_commit" and e.get("is_player", True) and str(e.get("command", "")) != "EnemyDeploy"
+    ]
     by_seq: Dict[int, dict] = {}
     for c in commits:
         seq = int(c.get("seq", 0))
@@ -139,15 +151,103 @@ def replay_actual_timeline(
     actual_decisions: List[ActionDecision],
     recorded_base_cts: List[int],
     base_ct_mode: str = "avg",
+    recorded_return_cts: Optional[List[int]] = None,
+    recorded_enemy_return_cts: Optional[List[int]] = None,
 ) -> BattleState:
     st = initial_state.clone()
-    step_until_player_decision(st, base_ct_mode=base_ct_mode)
+    step_until_player_decision(st, base_ct_mode=base_ct_mode, recorded_enemy_return_cts=recorded_enemy_return_cts)
     for dec in actual_decisions:
         if st.done:
             break
-        apply_player_decision(st, dec, recorded_base_cts=recorded_base_cts, base_ct_mode=base_ct_mode)
-        step_until_player_decision(st, base_ct_mode=base_ct_mode)
+        apply_player_decision(
+            st,
+            dec,
+            recorded_base_cts=recorded_base_cts,
+            base_ct_mode=base_ct_mode,
+            recorded_return_cts=recorded_return_cts,
+        )
+        step_until_player_decision(st, base_ct_mode=base_ct_mode, recorded_enemy_return_cts=recorded_enemy_return_cts)
     return st
+
+
+def compute_tick_calibration(
+    events: List[dict],
+    actual_decisions: List[ActionDecision],
+    actual_replay: BattleState,
+    rec: dict,
+    unmodeled: list,
+) -> dict:
+    """Compare simulated actual_replay trajectory against logged action_commit / tick_snapshot / summary."""
+    summary = next((e for e in reversed(events) if e.get("type") == "battle_summary"), {}) or {}
+    logged_total_dmg = int(summary.get("total_player_damage", 0) or 0)
+    if logged_total_dmg <= 0:
+        logged_total_dmg = sum(
+            int(e.get("damage", 0) or 0)
+            for e in events
+            if e.get("type") == "damage_segment" and e.get("attacker_is_player", True)
+        )
+
+    sim_total_dmg = actual_replay.total_player_damage
+    if logged_total_dmg > 0:
+        total_dmg_rel_err = abs(sim_total_dmg - logged_total_dmg) / float(logged_total_dmg)
+    else:
+        total_dmg_rel_err = 0.0
+
+    # Compare per-decision CT alignment & EX alignment
+    commits_by_seq: Dict[int, dict] = {}
+    for e in events:
+        if e.get("type") == "action_commit" and e.get("is_player", True) and str(e.get("command", "")) in ("Attack", "Charge", "Unison"):
+            commits_by_seq[int(e.get("seq", 0))] = e
+    logged_commits = [commits_by_seq[k] for k in sorted(commits_by_seq.keys())]
+
+    ct_mismatch_count = 0
+    ex_mismatch_count = 0
+    first_ct_drift: Optional[dict] = None
+    first_ex_drift: Optional[dict] = None
+
+    for idx, step in enumerate(actual_replay.history):
+        if idx < len(actual_decisions):
+            expected_ct = actual_decisions[idx].ct
+            if expected_ct > 0 and step.ct != expected_ct:
+                ct_mismatch_count += 1
+                if first_ct_drift is None:
+                    first_ct_drift = {"step": idx + 1, "logged_ct": expected_ct, "sim_ct": step.ct, "action": step.decision.kind}
+        if idx < len(logged_commits):
+            logged_ex_before = logged_commits[idx].get("player_ex_before")
+            if logged_ex_before is not None and int(logged_ex_before) > 0:
+                if abs(step.ex_before - int(logged_ex_before)) > 2:
+                    ex_mismatch_count += 1
+                    if first_ex_drift is None:
+                        first_ex_drift = {"step": idx + 1, "ct": step.ct, "logged_ex": int(logged_ex_before), "sim_ex": step.ex_before}
+
+    unmodeled_dicts = [
+        {
+            "unit": u.unit_name,
+            "skill_id": u.skill_id,
+            "skill": u.skill_name,
+            "effect_type": u.effect_type,
+            "v1": u.v1,
+            "target": u.target,
+        }
+        for u in unmodeled
+    ]
+    tier = "L1" if len(unmodeled_dicts) == 0 else "L2"
+    l1_pass = (total_dmg_rel_err < 0.01) and (ct_mismatch_count == 0)
+
+    return {
+        "tier": tier,
+        "l1_gate_pass": l1_pass,
+        "logged_total_damage": logged_total_dmg,
+        "sim_total_damage": sim_total_dmg,
+        "total_dmg_rel_err": round(total_dmg_rel_err, 6),
+        "max_seg_rel_err": round(float(rec.get("max_obs_rel_err", 0.0)), 6),
+        "ct_mismatch_count": ct_mismatch_count,
+        "ex_mismatch_count": ex_mismatch_count,
+        "first_ct_drift": first_ct_drift,
+        "first_ex_drift": first_ex_drift,
+        "first_drift_segment": rec.get("first_drift_segment"),
+        "unmodeled_effects": unmodeled_dicts,
+    }
 
 
 def format_decision(dec: ActionDecision, unit_names: Dict[int, str]) -> str:
@@ -164,36 +264,99 @@ def format_decision(dec: ActionDecision, unit_names: Dict[int, str]) -> str:
     return f"ATTACK{ex_str} (L={ldr_name} -> T{dec.target_slot + 1})"
 
 
+def _serialize_timeline(hist, unit_names: Dict[int, str], include_note: bool = False) -> List[dict]:
+    out = []
+    for idx, s in enumerate(hist):
+        item = {
+            "step": idx + 1,
+            "ct": s.ct,
+            "wave": s.wave,
+            "action": format_decision(s.decision, unit_names),
+            "kind": s.decision.kind,
+            "leader_slot": s.decision.leader_slot,
+            "actor_slots": list(s.actor_slots),
+            "dmg": s.damage_dealt,
+            "rush": s.rush_after,
+            "ex_before": s.ex_before,
+            "ex": s.ex_after,
+            "ex_overflow": s.ex_overflow,
+            "enemy_hp_after": s.enemy_hp_after,
+            "return_cts": dict(s.return_cts),
+            "active_buffs": {
+                str(slot): [{"type": bt, "val": bv, "rem_ct": bct} for bt, bv, bct in blist]
+                for slot, blist in s.active_buffs_summary.items()
+            },
+            "segments": [
+                {
+                    "hit_kind": sg.hit_kind,
+                    "attacker": sg.attacker_name,
+                    "target_slot": sg.target_slot,
+                    "damage": sg.damage,
+                    "rush": sg.rush,
+                    "stunned": sg.target_stunned,
+                    "brackets": sg.brackets,
+                }
+                for sg in s.segments
+            ],
+        }
+        if include_note:
+            item["note"] = s.decision.note
+        out.append(item)
+    return out
+
+
 def analyze_battle_file(
     jsonl_path: str,
     objective: str = "total_war",
     beam_width: int = 24,
     max_decisions: int = 45,
     base_ct_mode: str = "avg",
+    run_search: bool = True,
 ) -> dict:
     events = load_jsonl(jsonl_path)
-    start = next((e for e in events if e.get("type") == "battle_start"), {})
+    start = next((e for e in reversed(events) if e.get("type") == "battle_start"), {})
     summary = next((e for e in reversed(events) if e.get("type") == "battle_summary"), {})
 
     rec = reconcile_logged_segments(events)
-    init_state, recorded_base_cts = build_initial_state_from_jsonl(events)
-    actual_decisions = extract_actual_decisions(events)
-    actual_replay = replay_actual_timeline(init_state, actual_decisions, recorded_base_cts, base_ct_mode=base_ct_mode)
+    roster = load_roster_from_events(events)
+    init_state = build_state_from_roster(roster)
+    p_base_cts, p_return_cts, e_return_cts = extract_recorded_ct_streams(events)
+    unmodeled = audit_skill_effects(init_state.allies)
 
-    beam_res: BeamSearchResult = run_beam_search(
+    actual_decisions = extract_actual_decisions(events)
+    # Use recorded return_cts when they match the decision stream for deterministic CT tracking
+    actual_replay = replay_actual_timeline(
         init_state,
-        recorded_base_cts=recorded_base_cts,
-        objective=objective,
-        beam_width=beam_width,
-        max_decisions=max_decisions,
+        actual_decisions,
+        p_base_cts,
         base_ct_mode=base_ct_mode,
+        recorded_return_cts=p_return_cts if p_return_cts else None,
+        recorded_enemy_return_cts=e_return_cts if e_return_cts else None,
     )
+    calibration = compute_tick_calibration(events, actual_decisions, actual_replay, rec, unmodeled)
+
+    if run_search:
+        beam_res: BeamSearchResult = run_beam_search(
+            init_state,
+            recorded_base_cts=p_base_cts,
+            objective=objective,
+            beam_width=beam_width,
+            max_decisions=max_decisions,
+            base_ct_mode=base_ct_mode,
+        )
+        opt = beam_res.best_state
+        explored_nodes = beam_res.explored_nodes
+        eff_beam_w = beam_res.beam_width
+    else:
+        opt = actual_replay
+        explored_nodes = 0
+        eff_beam_w = 0
 
     unit_names = {u.slot: u.name for u in init_state.allies}
 
     # Build step-by-step diff between actual replay and optimal beam trajectory
     diffs = []
-    opt_hist = beam_res.best_state.history
+    opt_hist = opt.history
     act_hist = actual_replay.history
     n_steps = max(len(act_hist), len(opt_hist))
     for i in range(n_steps):
@@ -215,16 +378,25 @@ def analyze_battle_file(
                 }
             )
 
-    opt = beam_res.best_state
     act_score = actual_replay.total_war_score()
     opt_score = opt.total_war_score()
+
+    # Optional diagnostics hook (WP-2 Task 2.1)
+    mistakes = []
+    try:
+        from diagnostics import analyze_mistakes
+        mistakes = analyze_mistakes(init_state, actual_replay, opt)
+    except ImportError:
+        mistakes = []
 
     return {
         "file": os.path.basename(jsonl_path),
         "battle_ref": start.get("battle_ref", summary.get("battle_ref", "unknown")),
         "stage_name": start.get("stage_name", start.get("quest_name", "")),
         "objective": objective,
+        "roster_warnings": roster.warnings,
         "reconcile": rec,
+        "calibration": calibration,
         "logged_summary": {
             "result": summary.get("result", "UNKNOWN"),
             "total_player_damage": int(summary.get("total_player_damage", 0) or 0),
@@ -244,24 +416,15 @@ def analyze_battle_file(
             "max_single_hit": actual_replay.max_single_hit,
             "overkill": actual_replay.overkill_damage,
             "max_rush": actual_replay.max_rush,
+            "total_ex_overflow": actual_replay.total_ex_overflow,
             "total_war_score": round(act_score, 2),
-            "timeline": [
-                {
-                    "step": idx + 1,
-                    "ct": s.ct,
-                    "action": format_decision(s.decision, unit_names),
-                    "dmg": s.damage_dealt,
-                    "rush": s.rush_after,
-                    "ex": s.ex_after,
-                }
-                for idx, s in enumerate(act_hist)
-            ],
+            "timeline": _serialize_timeline(act_hist, unit_names, include_note=False),
         },
         "optimal_strategy": {
             "result": opt.result,
             "steps": len(opt_hist),
-            "explored_nodes": beam_res.explored_nodes,
-            "beam_width": beam_res.beam_width,
+            "explored_nodes": explored_nodes,
+            "beam_width": eff_beam_w,
             "end_ct": opt.ct,
             "remaining_ct": max(0, opt.max_ct - opt.ct),
             "total_damage": opt.total_player_damage,
@@ -269,28 +432,20 @@ def analyze_battle_file(
             "max_single_hit": opt.max_single_hit,
             "overkill": opt.overkill_damage,
             "max_rush": opt.max_rush,
+            "total_ex_overflow": opt.total_ex_overflow,
             "total_war_score": round(opt_score, 2),
             "score_gain": round(opt_score - act_score, 2),
             "damage_gain": opt.total_player_damage - actual_replay.total_player_damage,
-            "timeline": [
-                {
-                    "step": idx + 1,
-                    "ct": s.ct,
-                    "action": format_decision(s.decision, unit_names),
-                    "note": s.decision.note,
-                    "dmg": s.damage_dealt,
-                    "rush": s.rush_after,
-                    "ex": s.ex_after,
-                }
-                for idx, s in enumerate(opt_hist)
-            ],
+            "timeline": _serialize_timeline(opt_hist, unit_names, include_note=True),
         },
         "divergences": diffs,
+        "mistakes": mistakes,
     }
 
 
 def render_markdown_report(report: dict) -> str:
     rec = report["reconcile"]
+    cal = report.get("calibration", {})
     act = report["actual_replay"]
     opt = report["optimal_strategy"]
     lines = [
@@ -298,6 +453,7 @@ def render_markdown_report(report: dict) -> str:
         "",
         f"- **优化目标**: `{report['objective']}` (Beam Width = `{opt['beam_width']}`, 搜索节点 = `{opt['explored_nodes']}`)",
         f"- **对账校验**: 段数={rec['total_segments']}, 精确={rec['exact_matches']}, 近似={rec['approx_matches']}, 未解={rec['unexplained']}, C#/Python公式漂移={rec['max_cs_py_drift']*100:.4f}%, HP残差={rec['cs_residual_hp']}",
+        f"- **逐 Tick 校准 ({cal.get('tier', 'L1')})**: 总伤相对误差={cal.get('total_dmg_rel_err', 0.0)*100:.2f}%, CT偏差={cal.get('ct_mismatch_count', 0)}, EX偏差={cal.get('ex_mismatch_count', 0)}, 未建模词条={len(cal.get('unmodeled_effects', []))}",
         "",
         "## 1. 实战模拟 vs 最优解总览",
         "",
@@ -311,10 +467,18 @@ def render_markdown_report(report: dict) -> str:
         f"| 最大 RUSH | {act['max_rush']} | {opt['max_rush']} | {opt['max_rush'] - act['max_rush']:+d} |",
         f"| 总力战估算分 | {act['total_war_score']:,.1f} | {opt['total_war_score']:,.1f} | {opt['score_gain']:+,.1f} |",
         "",
-        "## 2. 关键决策分歧点（实战 vs 最优建议）",
-        "",
     ]
 
+    mistakes = report.get("mistakes", [])
+    if mistakes:
+        lines.extend(["## 2. 自动归因失误清单", "", "| CT | 失误类型 | 说明 | 伤害差值 | 总力战分差 |", "| ---: | :--- | :--- | ---: | ---: |"])
+        for m in mistakes:
+            lines.append(
+                f"| CT {m['ct']} | `{m['category']}` | {m['summary']} | {m['damage_loss']:+,} | {m['score_loss']:+,.1f} |"
+            )
+        lines.append("")
+
+    lines.extend(["## 3. 关键决策分歧点（实战 vs 最优建议）", ""])
     if not report["divergences"]:
         lines.append("> 实战操作轴与当前束搜索最优解完全一致！")
     else:
@@ -325,7 +489,7 @@ def render_markdown_report(report: dict) -> str:
             opt_cell = f"CT {d['optimal_ct']}: {d['optimal_action']}" if d["optimal_ct"] is not None else "-"
             lines.append(f"| #{d['step']} | {act_cell} | {d['actual_dmg']:,} | {opt_cell} | {d['optimal_dmg']:,} |")
 
-    lines.extend(["", "## 3. 最优解完整操作轴", "", "| 步 | CT | 指令 | 当步伤 | RUSH | 剩余EX |", "| ---: | ---: | :--- | ---: | ---: | ---: |"])
+    lines.extend(["", "## 4. 最优解完整操作轴", "", "| 步 | CT | 指令 | 当步伤 | RUSH | 剩余EX |", "| ---: | ---: | :--- | ---: | ---: | ---: |"])
     for s in opt["timeline"]:
         lines.append(f"| {s['step']} | {s['ct']} | {s['action']} | {s['dmg']:,} | {s['rush']} | {s['ex']} |")
 
@@ -341,6 +505,8 @@ def main() -> int:
     ap.add_argument("--base-ct", choices=["avg", "min", "max"], default="avg")
     ap.add_argument("--out-md", default="", help="Write Markdown report to this path")
     ap.add_argument("--out-json", default="", help="Write JSON report to this path")
+    ap.add_argument("--calibrate-only", action="store_true", help="Skip Beam Search and only run per-tick calibration")
+    ap.add_argument("--strict", action="store_true", help="Exit non-zero if total_dmg_rel_err >= 1.0% or ct_mismatch_count > 0")
     args = ap.parse_args()
 
     report = analyze_battle_file(
@@ -349,6 +515,7 @@ def main() -> int:
         beam_width=args.beam,
         max_decisions=args.max_steps,
         base_ct_mode=args.base_ct,
+        run_search=not args.calibrate_only,
     )
 
     if args.out_md:
@@ -358,15 +525,24 @@ def main() -> int:
         with open(args.out_json, "w", encoding="utf-8") as fh:
             json.dump(report, fh, ensure_ascii=False, indent=2)
 
-    # Strictly ASCII console summary (Windows GBK console safe!)
     rec = report["reconcile"]
+    cal = report["calibration"]
     act = report["actual_replay"]
     opt = report["optimal_strategy"]
     print(f"[REPLAY] ref={report['battle_ref']} obj={report['objective']} beam={opt['beam_width']} nodes={opt['explored_nodes']}")
     print(f"[RECONCILE] segs={rec['total_segments']} exact={rec['exact_matches']} drift={rec['max_cs_py_drift']*100:.4f}% residual_hp={rec['cs_residual_hp']}")
+    print(
+        f"[CALIBRATE] tier={cal['tier']} dmg_err={cal['total_dmg_rel_err']*100:.2f}% "
+        f"max_seg_err={cal['max_seg_rel_err']*100:.2f}% ct_mismatch={cal['ct_mismatch_count']} "
+        f"ex_mismatch={cal['ex_mismatch_count']} unmodeled={len(cal['unmodeled_effects'])}"
+    )
     print(f"[ACTUAL ] result={act['result']} ct={act['end_ct']} dmg={act['total_damage']} max_turn={act['max_turn_damage']} ok={act['overkill']} tw_score={act['total_war_score']}")
     print(f"[OPTIMAL] result={opt['result']} ct={opt['end_ct']} dmg={opt['total_damage']} max_turn={opt['max_turn_damage']} ok={opt['overkill']} tw_score={opt['total_war_score']} gain={opt['score_gain']:+.2f}")
-    print(f"[DIFFS  ] count={len(report['divergences'])}")
+    print(f"[DIFFS  ] count={len(report['divergences'])} mistakes={len(report.get('mistakes', []))}")
+
+    if args.strict and not cal["l1_gate_pass"]:
+        print(f"[STRICT_FAIL] dmg_err={cal['total_dmg_rel_err']*100:.2f}% ct_mismatch={cal['ct_mismatch_count']} first_ct={cal['first_ct_drift']} first_seg={cal['first_drift_segment']}")
+        return 1
     return 0
 
 

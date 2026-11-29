@@ -1,0 +1,274 @@
+"""
+Server-SSOT SkillType & TargetType interpreter for Twinkle Star Knights.
+Uses live battle_start skill_effects as primary truth, optionally layered with
+_tskm_work/sim-solver/skills/overrides.json. Any unrecognized SkillType is explicitly
+recorded into unmodeled_effects[] rather than silently ignored.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
+
+# Verified against live Assembly-CSharp.dll TSKBattleSkillData+SkillType
+ATK_UP_TYPES: Set[int] = {
+    300, 320, 325, 336, 337, 340, 349, 360, 362, 363,
+    378, 380, 381, 389, 397, 30003, 30009, 30027, 30035, 30036, 30037,
+}
+CRIT_RATE_TYPES: Set[int] = {301, 321, 341, 385, 399}
+CRIT_DMG_TYPES: Set[int] = {357, 366, 373, 374, 382, 398, 30000, 30001, 30007, 30042, 30060, 2001, 2021}
+CT_RED_TYPES: Set[int] = {302, 322, 327, 342, 388, 390, 394, 30002}
+WEIGHT_UP_TYPES: Set[int] = {303, 323, 328}
+DMG_TAKEN_DOWN_TYPES: Set[int] = {304, 324, 329, 344}
+BARRIER_TYPES: Set[int] = {308, 318, 395}
+DMG_TAKEN_UP_TYPES: Set[int] = {404, 410, 411, 412, 415, 418, 419, 420, 421, 422, 424, 426, 428, 441, 442, 447}
+NAMED_DEBUFF_DEFAULTS: Dict[int, float] = {
+    414: 50.0,  # Target
+    416: 20.0,  # Purgatory
+    423: 10.0,  # Collapse
+    425: 20.0,  # Stigmata
+    429: 20.0,  # ExtremelyCold
+    430: 20.0,  # DemonicHindrance
+    434: 20.0,  # Electrification
+    435: 20.0,  # Crushing
+    436: 20.0,  # Laceration
+    439: 20.0,  # Refereeing
+}
+ATTACK_EFFECT_TYPES: Set[int] = {100, 101, 102, 107, 108, 109, 110, 111, 112, 115, 116, 117, 118, 119, 121}
+MULTI_HIT_ATTACK_TYPES: Set[int] = {101, 109, 114, 117, 118}
+PULL_FORWARD_TYPES: Set[int] = {201, 705, 706}
+KNOCKBACK_TYPES: Set[int] = {200, 204}
+WARP_TYPES: Set[int] = {202, 205}
+FORCE_MOVE_TYPES: Set[int] = {203}
+EX_RATE_BUFF_TYPES: Set[int] = {339, 370}
+EX_COST_DOWN_TYPES: Set[int] = {330, 338, 748}
+EX_GAUGE_UP_TYPES: Set[int] = {713, 718}
+HEAL_TYPES: Set[int] = {600, 601, 602, 605, 606, 607, 608}
+STUN_RECOVERY_TYPES: Set[int] = {603}
+STUN_GAUGE_DOWN_TYPES: Set[int] = {732}
+META_PASSTHROUGH_TYPES: Set[int] = {702, 703, 707, 376, 30006, 30008, 716}
+
+ALL_KNOWN_EFFECT_TYPES: Set[int] = (
+    ATK_UP_TYPES
+    | CRIT_RATE_TYPES
+    | CRIT_DMG_TYPES
+    | CT_RED_TYPES
+    | WEIGHT_UP_TYPES
+    | DMG_TAKEN_DOWN_TYPES
+    | BARRIER_TYPES
+    | DMG_TAKEN_UP_TYPES
+    | set(NAMED_DEBUFF_DEFAULTS.keys())
+    | ATTACK_EFFECT_TYPES
+    | PULL_FORWARD_TYPES
+    | KNOCKBACK_TYPES
+    | WARP_TYPES
+    | FORCE_MOVE_TYPES
+    | EX_RATE_BUFF_TYPES
+    | EX_COST_DOWN_TYPES
+    | EX_GAUGE_UP_TYPES
+    | HEAL_TYPES
+    | STUN_RECOVERY_TYPES
+    | STUN_GAUGE_DOWN_TYPES
+    | META_PASSTHROUGH_TYPES
+    | {335, 402, 405, 30043}
+)
+
+# Plain integer SkillTypes (NOT 0.01% scaled!)
+PLAIN_INT_VALUE_TYPES: Set[int] = {200, 201, 202, 203, 204, 205, 338, 339, 370, 705, 706, 713, 718, 732}
+
+# Verified against live Assembly-CSharp.dll TSKBattleSkillData+Target
+TARGET_NAMES: Dict[int, str] = {
+    1: "self",
+    2: "enemy_single",
+    3: "ally_all",
+    4: "enemy_all",
+    5: "attacker",
+    6: "defender",
+    11: "ally_atk_under",
+    12: "ally_spd_over",
+    13: "ally_spd_under",
+    23: "ally_front",
+    25: "ally_last",
+    26: "ally_stunned",
+    31: "ally_left2",
+    34: "ally_right1",
+    36: "ally_right3",
+    47: "ally_attr",
+    48: "ally_camp",
+    50: "ally_attr_or_camp",
+    51: "ally_attr_and_atk_kind",
+    56: "ally_adjacent",
+    61: "ally_behind",
+    63: "ally_unison",
+    100: "enemy_single",
+}
+
+
+@dataclass
+class UnmodeledEffect:
+    unit_name: str
+    skill_id: int
+    skill_name: str
+    effect_type: int
+    v1: int
+    target: int
+
+
+def load_skill_overrides(path: Optional[str] = None) -> Dict[int, dict]:
+    """Load optional overrides.json keyed by skill_id."""
+    if path is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, "skills", "overrides.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
+    result: Dict[int, dict] = {}
+    for item in doc.get("overrides", []):
+        sid = int(item.get("skill_id", 0) or 0)
+        if sid > 0:
+            result[sid] = item
+    return result
+
+
+def validate_overrides_file(overrides_path: str, schema_path: Optional[str] = None) -> Tuple[bool, List[str]]:
+    """Lightweight structural validator against schemas/skill_overrides.schema.json (no external jsonschema dep)."""
+    errors: List[str] = []
+    if not os.path.exists(overrides_path):
+        return False, [f"missing overrides file: {overrides_path}"]
+    with open(overrides_path, "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
+    if not isinstance(doc, dict):
+        return False, ["root must be object"]
+    if "schema_version" not in doc or not isinstance(doc["schema_version"], str):
+        errors.append("missing string schema_version")
+    ovs = doc.get("overrides")
+    if not isinstance(ovs, list):
+        errors.append("overrides must be array")
+        return False, errors
+
+    valid_scopes = {"single", "aoe_all", "aoe_adjacent", "self", "ally_all", "ally_front", "ally_last", "ally_unison"}
+    for idx, ov in enumerate(ovs):
+        if not isinstance(ov, dict) or not isinstance(ov.get("skill_id"), int):
+            errors.append(f"overrides[{idx}] missing integer skill_id")
+            continue
+        if "target_scope" in ov and ov["target_scope"] not in valid_scopes:
+            errors.append(f"overrides[{idx}] invalid target_scope={ov['target_scope']}")
+        if "hits" in ov and (not isinstance(ov["hits"], int) or ov["hits"] < 1):
+            errors.append(f"overrides[{idx}] hits must be int >= 1")
+        if "ex_cost" in ov and (not isinstance(ov["ex_cost"], int) or ov["ex_cost"] < 0):
+            errors.append(f"overrides[{idx}] ex_cost must be int >= 0")
+
+    if schema_path and os.path.exists(schema_path):
+        with open(schema_path, "r", encoding="utf-8") as fh:
+            json.load(fh)  # Ensure schema file itself is valid JSON
+
+    return len(errors) == 0, errors
+
+
+def effect_value_scaled(effect_type: int, v1: int) -> float:
+    """Convert raw BattleStartSkillEffectEntity.effect_value_1 using verified live scale."""
+    if effect_type in PLAIN_INT_VALUE_TYPES:
+        return float(v1)
+    return float(v1) / 100.0
+
+
+def resolve_ally_targets(
+    target_type: int,
+    actor,
+    alive_allies: list,
+    unison_allies: Optional[list] = None,
+    target_val: int = 0,
+    target_val2: int = 0,
+) -> list:
+    """Resolve exact TSKBattleSkillData.Target for ally-targeted effects."""
+    if not alive_allies:
+        return []
+    if target_type in (1, 5):  # Self / Attacker
+        return [actor]
+    if target_type == 3:  # AllyAll
+        return list(alive_allies)
+    if target_type == 23:  # AllyTargetNoteFront
+        return [min(alive_allies, key=lambda u: (u.ct_pos, u.slot))]
+    if target_type == 25:  # AllyTargetNoteLast
+        return [max(alive_allies, key=lambda u: (u.ct_pos, -u.slot))]
+    if target_type == 26:  # AllyTargetStan
+        stunned = [u for u in alive_allies if u.is_stun]
+        return stunned or [actor]
+    if target_type == 31:  # AllyTargetLeft2
+        left = [u for u in alive_allies if u.slot < actor.slot]
+        left.sort(key=lambda u: actor.slot - u.slot)
+        return left[:2] or [actor]
+    if target_type == 34:  # AllyTargetRight1
+        right = [u for u in alive_allies if u.slot > actor.slot]
+        right.sort(key=lambda u: u.slot - actor.slot)
+        return right[:1] or [actor]
+    if target_type == 36:  # AllyTargetRight3
+        right = [u for u in alive_allies if u.slot > actor.slot]
+        right.sort(key=lambda u: u.slot - actor.slot)
+        return right[:3] or [actor]
+    if target_type == 56:  # AllyTargetRightOrLeft (adjacent slots)
+        adj = [u for u in alive_allies if abs(u.slot - actor.slot) == 1]
+        return adj or [actor]
+    if target_type == 61:  # AllyNoteAfterN (allies behind actor on CT track)
+        behind = [u for u in alive_allies if u.slot != actor.slot and u.ct_pos >= actor.ct_pos]
+        behind.sort(key=lambda u: u.ct_pos)
+        return behind or [u for u in alive_allies if u.slot != actor.slot]
+    if target_type == 63:  # AllyUnison
+        return list(unison_allies) if unison_allies else [actor]
+    if target_type == 47 and target_val > 0:  # AllyTargetType (attr)
+        matched = [u for u in alive_allies if u.attr == target_val]
+        return matched or [actor]
+    if target_type == 48 and target_val > 0:  # AllyTargetRace (camp)
+        matched = [u for u in alive_allies if getattr(u, "camp", 0) == target_val]
+        return matched or list(alive_allies)
+    if target_type == 50:  # AllyTargetTypeOrRace
+        if target_val > 0 or target_val2 > 0:
+            matched = [
+                u for u in alive_allies
+                if (target_val > 0 and u.attr == target_val)
+                or (target_val2 > 0 and getattr(u, "camp", 0) == target_val2)
+            ]
+            if matched:
+                return matched
+        return list(alive_allies)
+    if target_type == 51:  # AllyTargetTypeAndAttackType
+        return list(alive_allies)
+    # Fallback: single/self if unknown small code, else all allies
+    return [actor] if target_type <= 2 else list(alive_allies)
+
+
+def resolve_enemy_targets(target_type: int, primary_target, alive_enemies: list) -> list:
+    """Resolve exact TSKBattleSkillData.Target for enemy-targeted effects."""
+    if not alive_enemies:
+        return []
+    if target_type in (4, 11, 12, 13):  # EnemyAll / multi-target
+        return list(alive_enemies)
+    return [primary_target] if primary_target in alive_enemies else [alive_enemies[0]]
+
+
+def audit_skill_effects(units: list) -> List[UnmodeledEffect]:
+    """Scan all active skills on units and report any unrecognized effect_type."""
+    unmodeled: List[UnmodeledEffect] = []
+    seen = set()
+    for u in units:
+        for sk in getattr(u, "skills", []):
+            for ef in getattr(sk, "effects", []):
+                et = int(getattr(ef, "effect_type", 0))
+                if et > 0 and et not in ALL_KNOWN_EFFECT_TYPES:
+                    key = (u.name, sk.skill_id, et)
+                    if key not in seen:
+                        seen.add(key)
+                        unmodeled.append(
+                            UnmodeledEffect(
+                                unit_name=u.name,
+                                skill_id=sk.skill_id,
+                                skill_name=sk.name,
+                                effect_type=et,
+                                v1=int(getattr(ef, "v1", 0)),
+                                target=int(getattr(ef, "target", 0)),
+                            )
+                        )
+    return unmodeled

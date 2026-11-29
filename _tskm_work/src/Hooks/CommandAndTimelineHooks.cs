@@ -205,12 +205,44 @@ internal static class CommandAndTimelineHooks
         try
         {
             if (GameRef.IsNull(__instance)) return;
-            if (!GameStateReader.IsPlayerNote(__instance)) return;
-            Plugin.SessionStore.RecordHookHit("deploy");
+            bool isPlayer = GameStateReader.IsPlayerNote(__instance);
+            Plugin.SessionStore.RecordHookHit(isPlayer ? "deploy" : "enemyDeploy");
             int slot = GameStateReader.FindSlotIndex(__instance);
             int finalReturnCt = __instance.GetNoteCount;
-            int rawCt = __instance.CT;
-            Plugin.SessionStore.RecordSampledReturnCt(slot, rawCt > 0 ? rawCt : finalReturnCt, finalReturnCt);
+
+            int minWt = 0, maxWt = 0;
+            try { minWt = __instance.GetMinWt(); } catch { }
+            try { maxWt = __instance.GetMaxWt(); } catch { }
+            var buffs = GameStateReader.ReadBuffs(__instance);
+            var (_, _, _, ctRedPct, _, _, _, _, _) = Policy.BuffCatalogPolicy.SummarizeUnitBuffs(buffs);
+            int sampledBaseCt = Policy.CtTimelinePolicy.InferSampledBaseCt(finalReturnCt, ctRedPct, minWt, maxWt);
+
+            if (isPlayer)
+            {
+                Plugin.SessionStore.RecordSampledReturnCt(slot, sampledBaseCt, finalReturnCt);
+            }
+            else
+            {
+                var main = GameStateReader.CurrentBattleMain;
+                int ct = GameRef.IsAlive(main) ? main.turnCount : 0;
+                int wave = GameRef.IsAlive(main) ? (main.nowWave + 1) : 1;
+                var ud = __instance.UnitData;
+                var cmd = new ActionCommitRecord
+                {
+                    Ct = ct,
+                    Wave = wave,
+                    IsPlayer = false,
+                    CommandKind = "EnemyDeploy",
+                    LeaderSlot = slot,
+                    TargetSlot = -1,
+                    ActorUnitId = ud != null ? ud.Id : 0,
+                    ActorName = ud != null ? (!string.IsNullOrEmpty(ud.CharacterName) ? ud.CharacterName : (ud.UnitName ?? "")) : "",
+                    ActorSlots = slot >= 0 ? new List<int> { slot } : new List<int>(),
+                    SampledBaseCt = new List<int> { sampledBaseCt },
+                    ReturnCt = new List<int> { finalReturnCt },
+                };
+                Plugin.SessionStore.RecordActionCommit(cmd);
+            }
         }
         catch (Exception ex)
         {

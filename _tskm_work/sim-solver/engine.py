@@ -1,17 +1,22 @@
 """
 Deterministic discrete CT battle engine for Twinkle Star Knights.
-Loads initial state from a TskAnalyzer .jsonl battle log (battle_start + initial tick_snapshot),
-replays exact player actions with recorded sampled_base_ct, or evaluates counterfactual branches
-for Beam Search optimal strategy discovery.
+Supports:
+  - Server-SSOT skill interpretation via skill_interpreter.py + roster_loader.py
+  - Multi-wave inheritance (ally CT/HP/EX preserved; enemy EX += sum(new wave base EX))
+  - Rush break & protection rules (DEF role and full barrier absorption protect Rush; Overheal breaks Rush)
+  - Mid-Unison stun break & 3-tier stun decay (mob 25->20->15, boss 20->16->12)
+  - Over Rush 300 cap (8.04x)
+  - Deterministic replay via recorded return_ct / sampled_base_ct
+  - Fast manual BattleState.clone() (no copy.deepcopy) for sub-400ms Beam Search
 """
 
 from __future__ import annotations
 
-import copy
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from mechanics import (
+    EX_DIVISORS,
     EX_GAUGE_CAP,
     EXPECTED_ROLL,
     NORMAL_ATTACK_BASE_KB,
@@ -37,27 +42,34 @@ from mechanics import (
     rumble_party_mod,
     unison_party_mod,
 )
-
-# SkillType groups matching TSKBattleSkillData+SkillType
-ATK_UP_TYPES = {300, 320, 325, 336, 337, 340, 349, 360, 362, 363, 378, 380, 381, 389, 397, 30003, 30027, 30035, 30036, 30037}
-CRIT_RATE_TYPES = {301, 321, 341, 385, 399}
-CRIT_DMG_TYPES = {357, 366, 373, 374, 382, 398, 30000, 30001, 30042, 30060, 2001, 2021}
-CT_RED_TYPES = {302, 322, 327, 342, 388, 390, 394, 30002}
-DMG_TAKEN_UP_TYPES = {404, 410, 411, 412, 415, 418, 419, 420, 421, 422, 424, 428, 441, 442}
-DMG_TAKEN_DOWN_TYPES = {304, 324, 344}
-NAMED_DEBUFF_DEFAULTS = {
-    414: 50.0,  # Target
-    416: 20.0,  # Purgatory
-    423: 10.0,  # Collapse
-    425: 20.0,  # Stigmata
-    429: 20.0,  # ExtremelyCold
-    430: 20.0,  # DemonicHindrance
-    434: 20.0,  # Electrification
-    435: 20.0,  # Crushing
-    436: 20.0,  # Laceration
-    439: 20.0,  # Refereeing
-}
-ATTACK_EFFECT_TYPES = {100, 101, 102, 107, 108, 109, 110, 111, 112, 115, 116, 117, 118, 119, 121}
+from roster_loader import LoadedRoster, LoadedUnit, LoadedWave, load_roster_from_events
+from skill_interpreter import (
+    ATK_UP_TYPES,
+    ATTACK_EFFECT_TYPES,
+    BARRIER_TYPES,
+    CRIT_DMG_TYPES,
+    CRIT_RATE_TYPES,
+    CT_RED_TYPES,
+    DMG_TAKEN_DOWN_TYPES,
+    DMG_TAKEN_UP_TYPES,
+    EX_GAUGE_UP_TYPES,
+    EX_RATE_BUFF_TYPES,
+    FORCE_MOVE_TYPES,
+    HEAL_TYPES,
+    KNOCKBACK_TYPES,
+    MULTI_HIT_ATTACK_TYPES,
+    NAMED_DEBUFF_DEFAULTS,
+    PULL_FORWARD_TYPES,
+    STUN_GAUGE_DOWN_TYPES,
+    STUN_RECOVERY_TYPES,
+    WARP_TYPES,
+    WEIGHT_UP_TYPES,
+    audit_skill_effects,
+    effect_value_scaled,
+    load_skill_overrides,
+    resolve_ally_targets,
+    resolve_enemy_targets,
+)
 
 
 @dataclass
@@ -75,6 +87,8 @@ class SimEffect:
     v3: int = 0
     time: int = 0
     target: int = 0
+    target_val: int = 0
+    target_val2: int = 0
 
 
 @dataclass
@@ -93,6 +107,7 @@ class SimUnit:
     unit_id: int
     name: str
     attr: int = 0
+    camp: int = 0
     role: int = 0
     base_atk: int = 3000
     crit_rate: int = 20
@@ -115,6 +130,38 @@ class SimUnit:
     skills: List[SimSkill] = field(default_factory=list)
     buffs: List[SimBuff] = field(default_factory=list)
 
+    def clone(self) -> "SimUnit":
+        # Skills are immutable during simulation; share reference for 20-40x speedup over deepcopy.
+        return SimUnit(
+            slot=self.slot,
+            is_player=self.is_player,
+            unit_id=self.unit_id,
+            name=self.name,
+            attr=self.attr,
+            camp=self.camp,
+            role=self.role,
+            base_atk=self.base_atk,
+            crit_rate=self.crit_rate,
+            min_wt=self.min_wt,
+            max_wt=self.max_wt,
+            charge_wt=self.charge_wt,
+            weight=self.weight,
+            ex_rate=self.ex_rate,
+            is_boss=self.is_boss,
+            ct_pos=self.ct_pos,
+            is_charge=self.is_charge,
+            is_stun=self.is_stun,
+            stun_wt=self.stun_wt,
+            stun_count=self.stun_count,
+            is_waiting_unison=self.is_waiting_unison,
+            dead=self.dead,
+            fastest_ct_lock=self.fastest_ct_lock,
+            passive_adv_dmg_pct=self.passive_adv_dmg_pct,
+            passive_stun_dmg_pct=self.passive_stun_dmg_pct,
+            skills=self.skills,
+            buffs=[SimBuff(b.skill_type, b.value, b.rem_ct) for b in self.buffs],
+        )
+
     def atk_pct_sum(self) -> float:
         return sum(b.value for b in self.buffs if b.skill_type in ATK_UP_TYPES)
 
@@ -128,6 +175,9 @@ class SimUnit:
         pos = sum(b.value for b in self.buffs if b.skill_type in CT_RED_TYPES)
         neg = sum(b.value for b in self.buffs if b.skill_type == 402)
         return pos - neg
+
+    def weight_mod_pct(self) -> float:
+        return sum(b.value for b in self.buffs if b.skill_type in WEIGHT_UP_TYPES)
 
     def dmg_taken_up_pct(self) -> float:
         return sum(b.value for b in self.buffs if b.skill_type in DMG_TAKEN_UP_TYPES)
@@ -148,7 +198,7 @@ class SimUnit:
         return any(b.skill_type == 30043 for b in self.buffs)
 
     def ex_rate_buff_sum(self) -> float:
-        return sum(b.value for b in self.buffs if b.skill_type in (339, 370))
+        return sum(b.value for b in self.buffs if b.skill_type in EX_RATE_BUFF_TYPES)
 
     def battle_atk(self) -> int:
         return compute_battle_atk(self.base_atk, self.atk_pct_sum(), self.is_charge)
@@ -157,7 +207,6 @@ class SimUnit:
         if duration_ct <= 0:
             duration_ct = 999
         if skill_type in NAMED_DEBUFF_DEFAULTS:
-            # Same named debuff refreshes duration rather than stacking
             for b in self.buffs:
                 if b.skill_type == skill_type:
                     b.rem_ct = max(b.rem_ct, duration_ct)
@@ -165,15 +214,31 @@ class SimUnit:
                     return
         self.buffs.append(SimBuff(skill_type=skill_type, value=value, rem_ct=duration_ct))
 
-    def tick_buffs(self) -> None:
-        kept = []
+    def tick_buffs(self) -> List[SimBuff]:
+        """Advance buff durations by 1 CT and return any buffs that just expired."""
+        kept: List[SimBuff] = []
+        expired: List[SimBuff] = []
         for b in self.buffs:
             if b.rem_ct >= 999:
                 kept.append(b)
             elif b.rem_ct > 1:
                 b.rem_ct -= 1
                 kept.append(b)
+            else:
+                expired.append(b)
         self.buffs = kept
+        return expired
+
+
+@dataclass
+class WaveSpec:
+    wave: int
+    is_boss: bool
+    enemy_hp: int
+    enemy_max_hp: int
+    enemy_stun_gauge: int
+    enemy_base_ex: int
+    enemies: List[SimUnit]
 
 
 @dataclass
@@ -187,6 +252,18 @@ class ActionDecision:
 
 
 @dataclass
+class SimSegmentDetail:
+    hit_kind: str
+    attacker_slot: int
+    attacker_name: str
+    target_slot: int
+    damage: int
+    rush: int
+    target_stunned: bool
+    brackets: Dict[str, float]
+
+
+@dataclass
 class SimStepLog:
     ct: int
     decision: ActionDecision
@@ -194,15 +271,25 @@ class SimStepLog:
     rush_after: int
     ex_after: int
     enemy_hp_after: int
+    wave: int = 1
+    ex_before: int = 0
+    ex_overflow: int = 0
+    actor_slots: List[int] = field(default_factory=list)
+    return_cts: Dict[int, int] = field(default_factory=dict)
+    active_buffs_summary: Dict[int, List[Tuple[int, float, int]]] = field(default_factory=dict)
+    segments: List[SimSegmentDetail] = field(default_factory=list)
 
 
 @dataclass
 class BattleState:
     ct: int = 0
     max_ct: int = 180
+    wave: int = 1
     boost_pct: float = 0.0
     player_hp: int = 50000
     player_max_hp: int = 50000
+    player_barrier_hp: int = 0
+    player_overheal: int = 0
     enemy_hp: int = 1000000
     enemy_max_hp: int = 1000000
     player_ex: int = 200
@@ -215,18 +302,58 @@ class BattleState:
     player_max_stun_gauge: int = 8
     allies: List[SimUnit] = field(default_factory=list)
     enemies: List[SimUnit] = field(default_factory=list)
+    pending_waves: List[WaveSpec] = field(default_factory=list)
     total_player_damage: int = 0
     max_turn_damage: int = 0
     max_single_hit: int = 0
     overkill_damage: int = 0
     max_rush: int = 0
+    total_ex_overflow: int = 0
     done: bool = False
     result: str = "IN_PROGRESS"
     history: List[SimStepLog] = field(default_factory=list)
+    recent_expirations: List[Tuple[int, int, int, float]] = field(default_factory=list)  # (ct, slot, skill_type, value)
     rng_cursor: int = 0
+    return_ct_cursor: int = 0
+    enemy_rng_cursor: int = 0
 
     def clone(self) -> "BattleState":
-        return copy.deepcopy(self)
+        return BattleState(
+            ct=self.ct,
+            max_ct=self.max_ct,
+            wave=self.wave,
+            boost_pct=self.boost_pct,
+            player_hp=self.player_hp,
+            player_max_hp=self.player_max_hp,
+            player_barrier_hp=self.player_barrier_hp,
+            player_overheal=self.player_overheal,
+            enemy_hp=self.enemy_hp,
+            enemy_max_hp=self.enemy_max_hp,
+            player_ex=self.player_ex,
+            enemy_ex=self.enemy_ex,
+            player_rush=self.player_rush,
+            enemy_rush=self.enemy_rush,
+            enemy_stun_gauge=self.enemy_stun_gauge,
+            enemy_max_stun_gauge=self.enemy_max_stun_gauge,
+            player_stun_gauge=self.player_stun_gauge,
+            player_max_stun_gauge=self.player_max_stun_gauge,
+            allies=[u.clone() for u in self.allies],
+            enemies=[u.clone() for u in self.enemies],
+            pending_waves=self.pending_waves,  # immutable wave templates; sliced on transition
+            total_player_damage=self.total_player_damage,
+            max_turn_damage=self.max_turn_damage,
+            max_single_hit=self.max_single_hit,
+            overkill_damage=self.overkill_damage,
+            max_rush=self.max_rush,
+            total_ex_overflow=self.total_ex_overflow,
+            done=self.done,
+            result=self.result,
+            history=list(self.history),
+            recent_expirations=list(self.recent_expirations[-16:]),
+            rng_cursor=self.rng_cursor,
+            return_ct_cursor=self.return_ct_cursor,
+            enemy_rng_cursor=self.enemy_rng_cursor,
+        )
 
     def over_rush_cap(self) -> int:
         if any(u.has_over_rush() for u in self.allies):
@@ -250,7 +377,48 @@ class BattleState:
         return compute_total_war_max_dmg_score(peak) + compute_total_war_overkill_score(self.overkill_damage)
 
 
-def sample_base_ct(unit: SimUnit, recorded_base_cts: Optional[List[int]], cursor: int, mode: str = "avg") -> Tuple[int, int]:
+def _add_player_ex(state: BattleState, gain: int) -> int:
+    """Add EX to player gauge capped at EX_GAUGE_CAP, returning overflow amount."""
+    if gain <= 0:
+        return 0
+    raw = state.player_ex + gain
+    overflow = max(0, raw - EX_GAUGE_CAP)
+    state.player_ex = min(EX_GAUGE_CAP, raw)
+    state.total_ex_overflow += overflow
+    return overflow
+
+
+def _try_advance_wave(state: BattleState) -> bool:
+    """
+    Multi-wave transition rule:
+      - Preserves exact ally ct_pos, player_hp, player_ex, player_rush, ally buffs.
+      - Accumulates enemy_ex = prev_enemy_ex + sum(new_wave_base_ex).
+      - Spawns next wave's enemies & resets enemy stun gauge.
+    Returns True if a new wave was loaded, False if this was the final wave (WIN).
+    """
+    if not state.pending_waves:
+        state.done = True
+        state.result = "WIN"
+        return False
+
+    nxt = state.pending_waves[0]
+    state.pending_waves = state.pending_waves[1:]
+    state.wave = nxt.wave
+    state.enemy_hp = nxt.enemy_hp
+    state.enemy_max_hp = nxt.enemy_max_hp
+    state.enemy_stun_gauge = nxt.enemy_stun_gauge
+    state.enemy_max_stun_gauge = nxt.enemy_stun_gauge
+    state.enemy_ex = min(EX_GAUGE_CAP, state.enemy_ex + nxt.enemy_base_ex)
+    state.enemies = [e.clone() for e in nxt.enemies]
+    return True
+
+
+def sample_base_ct(
+    unit: SimUnit,
+    recorded_base_cts: Optional[List[int]],
+    cursor: int,
+    mode: str = "avg",
+) -> Tuple[int, int]:
     if unit.fastest_ct_lock:
         return unit.min_wt, cursor + (1 if recorded_base_cts and cursor < len(recorded_base_cts) else 0)
     if recorded_base_cts and cursor < len(recorded_base_cts):
@@ -266,12 +434,11 @@ def sample_base_ct(unit: SimUnit, recorded_base_cts: Optional[List[int]], cursor
 
 
 def advance_to_next_event(state: BattleState) -> None:
-    """Advance discrete CT ticks (1 CT = 1 Tick) until at least one unit arrives at 0 CT or time runs out."""
+    """Advance discrete CT ticks (1 CT = 1 Tick) until at least one unit arrives at 0 CT or battle ends."""
     while not state.done:
         if state.enemy_hp <= 0:
-            state.done = True
-            state.result = "WIN"
-            return
+            if not _try_advance_wave(state):
+                return
         if state.player_hp <= 0:
             state.done = True
             state.result = "LOSE"
@@ -295,10 +462,19 @@ def advance_to_next_event(state: BattleState) -> None:
             else:
                 if u.ct_pos > 0:
                     u.ct_pos -= 1
-            u.tick_buffs()
+            expired = u.tick_buffs()
+            if u.is_player and expired:
+                for b in expired:
+                    state.recent_expirations.append((state.ct, u.slot, b.skill_type, b.value))
+                if len(state.recent_expirations) > 32:
+                    state.recent_expirations = state.recent_expirations[-32:]
 
 
-def resolve_enemy_turn(state: BattleState, base_ct_mode: str = "avg") -> None:
+def resolve_enemy_turn(
+    state: BattleState,
+    base_ct_mode: str = "avg",
+    recorded_enemy_return_cts: Optional[List[int]] = None,
+) -> None:
     arrived = state.arrived_enemies()
     if not arrived:
         return
@@ -308,6 +484,7 @@ def resolve_enemy_turn(state: BattleState, base_ct_mode: str = "avg") -> None:
         state.result = "LOSE"
         return
 
+    # Front-most / leftmost alive ally as primary target
     target = allies[0]
     for e in arrived:
         compat = attribute_compatibility(e.attr, target.attr, False)
@@ -316,26 +493,56 @@ def resolve_enemy_turn(state: BattleState, base_ct_mode: str = "avg") -> None:
             is_critical=False,
             compatibility=compat,
             target_stunned=target.is_stun,
+            dmg_taken_down_pct=target.dmg_taken_down_pct(),
             rush_count=max(1, state.enemy_rush),
         )
         dmg = compute_damage(e.battle_atk(), brackets, EXPECTED_ROLL)
-        state.player_hp = max(0, state.player_hp - dmg)
         state.enemy_rush += 1
-        # DEF role (role == 4) protects Rush from breaking on hit (2024/06/05 rule)
-        if target.role != 4:
+
+        # Barrier absorbs damage before Overheal & HP; full barrier absorption protects Rush!
+        fully_absorbed_by_barrier = False
+        rem_dmg = dmg
+        if state.player_barrier_hp > 0:
+            if state.player_barrier_hp >= rem_dmg:
+                state.player_barrier_hp -= rem_dmg
+                rem_dmg = 0
+                fully_absorbed_by_barrier = True
+            else:
+                rem_dmg -= state.player_barrier_hp
+                state.player_barrier_hp = 0
+
+        # Overheal absorbs remaining damage before base HP, BUT Overheal damage STILL breaks Rush!
+        if rem_dmg > 0 and state.player_overheal > 0:
+            if state.player_overheal >= rem_dmg:
+                state.player_overheal -= rem_dmg
+                rem_dmg = 0
+            else:
+                rem_dmg -= state.player_overheal
+                state.player_overheal = 0
+
+        if rem_dmg > 0:
+            state.player_hp = max(0, state.player_hp - rem_dmg)
+
+        # Rush preservation rule: DEF role (role == 4) OR full barrier absorption preserves Rush
+        if not fully_absorbed_by_barrier and target.role != 4:
             state.player_rush = 0
-        # Cancel unison wait or charge if hit
+
         if target.is_waiting_unison:
             target.is_waiting_unison = False
-        kb = compute_knockback(NORMAL_ATTACK_BASE_KB, compat, target.weight, 0.0, target.is_charge)
+        kb = compute_knockback(NORMAL_ATTACK_BASE_KB, compat, target.weight, target.weight_mod_pct(), target.is_charge)
         target.is_charge = False
         target.ct_pos = clamp_ct(target.ct_pos + kb)
+
         # Non-DEF ally gains EX on hit (~divisor 10)
         if target.role != 4:
-            state.player_ex = min(EX_GAUGE_CAP, state.player_ex + compute_ex_gain(target.ex_rate, target.ex_rate_buff_sum(), 10.0))
+            _add_player_ex(state, compute_ex_gain(target.ex_rate, target.ex_rate_buff_sum(), EX_DIVISORS.get("non_def_hit", 10.0)))
 
-        base_ct, state.rng_cursor = sample_base_ct(e, None, state.rng_cursor, base_ct_mode)
-        e.ct_pos = compute_return_ct(base_ct, e.ct_reduction_pct())
+        if recorded_enemy_return_cts and state.enemy_rng_cursor < len(recorded_enemy_return_cts):
+            e.ct_pos = clamp_ct(recorded_enemy_return_cts[state.enemy_rng_cursor])
+            state.enemy_rng_cursor += 1
+        else:
+            base_ct, state.enemy_rng_cursor = sample_base_ct(e, None, state.enemy_rng_cursor, base_ct_mode)
+            e.ct_pos = compute_return_ct(base_ct, e.ct_reduction_pct())
 
     if state.player_hp <= 0:
         state.done = True
@@ -353,10 +560,9 @@ def resolve_rumble(state: BattleState) -> None:
     e_atk = sum(u.battle_atk() for u in e_arr)
 
     if p_atk >= e_atk:
-        # Player wins Rumble: winners retreat 3 CT (preserving Unison!), losers take Rumble dmg + forced stun + KB
         for u in p_arr:
             u.ct_pos = RUMBLE_WINNER_RETREAT_CT
-            state.player_ex = min(EX_GAUGE_CAP, state.player_ex + compute_ex_gain(u.ex_rate, u.ex_rate_buff_sum(), 5.0))
+            _add_player_ex(state, compute_ex_gain(u.ex_rate, u.ex_rate_buff_sum(), EX_DIVISORS.get("rumble_win", 5.0)))
         mod = rumble_party_mod(len(p_arr))
         per_enemy_atk = (p_atk * mod) / max(1, len(e_arr))
         turn_dmg = 0
@@ -379,7 +585,6 @@ def resolve_rumble(state: BattleState) -> None:
             dmg = compute_damage(per_enemy_atk, b, EXPECTED_ROLL)
             turn_dmg += dmg
             _apply_enemy_damage(state, dmg)
-            # Forced stun counts toward decay
             e.is_stun = True
             e.stun_wt = compute_stun_duration_ct(e.is_boss, e.stun_count)
             e.stun_count += 1
@@ -394,7 +599,8 @@ def resolve_rumble(state: BattleState) -> None:
             u.stun_count += 1
             u.ct_pos = clamp_ct(u.ct_pos + 4)
             u.is_charge = False
-            state.player_rush = 0
+            if u.role != 4:
+                state.player_rush = 0
 
 
 def _apply_enemy_damage(state: BattleState, dmg: int) -> None:
@@ -412,19 +618,35 @@ def _apply_enemy_damage(state: BattleState, dmg: int) -> None:
         else:
             state.enemy_hp -= dmg
     else:
-        # Subsequent hits in the same finishing turn also add to overkill tracking
         state.overkill_damage += dmg
 
 
-def _apply_stun_hit(state: BattleState, target: SimUnit, sub_stars: int) -> None:
+def _apply_stun_hit(state: BattleState, target: SimUnit, sub_stars: int) -> bool:
+    """Subtract stun stars. Returns True if this hit triggered Stun Break."""
     if target.is_stun or sub_stars <= 0:
-        return
+        return False
     state.enemy_stun_gauge -= sub_stars
     if state.enemy_stun_gauge <= 0:
         state.enemy_stun_gauge = state.enemy_max_stun_gauge
         target.is_stun = True
         target.stun_wt = compute_stun_duration_ct(target.is_boss, target.stun_count)
         target.stun_count += 1
+        return True
+    return False
+
+
+def _brackets_dict(b) -> Dict[str, float]:
+    return {
+        "A": round(b.A, 4),
+        "B": round(b.B, 4),
+        "C": round(b.C, 4),
+        "D": round(b.D, 4),
+        "E": round(b.E, 4),
+        "F": round(b.F, 4),
+        "G": round(b.G, 4),
+        "H": round(b.H, 4),
+        "I": round(b.I, 4),
+    }
 
 
 def _execute_ex_skill(
@@ -432,42 +654,91 @@ def _execute_ex_skill(
     actor: SimUnit,
     skill: SimSkill,
     primary_target: SimUnit,
-) -> int:
-    """Apply an EX skill's self-buffs first, then damage / debuffs / pull / KB per TSK timing order."""
+    unison_allies: List[SimUnit],
+    seg_out: List[SimSegmentDetail],
+) -> Tuple[int, int]:
+    """
+    Execute an EX skill following exact TSK timing order:
+      Pass 1: pre-damage buffs, debuffs, barrier/heal, EX gain, pull forward, stun gauge down
+      Pass 2: multi-hit damage segments (each hit increments RUSH and checks mid-hit stun)
+      Pass 3: post-damage knockback, warp, forced move, forced stun
+    Returns (total_damage, ex_overflow).
+    """
     if state.player_ex < skill.cost_ex:
-        return 0
+        return 0, 0
     state.player_ex -= skill.cost_ex
+    ex_overflow = 0
 
-    # Pass 1: self/ally buffs & debuffs & EX/pull effects apply BEFORE damage within the same skill
-    # Note: live TSK BattleStart stores percentage values in 0.01% units (e.g. 30000 = 300%, 5000 = 50%).
+    alive_allies = state.alive_allies()
+    alive_enemies = state.alive_enemies()
+
+    # Pass 1: Pre-damage buffs / debuffs / EX / pull
     for ef in skill.effects:
         et = ef.effect_type
-        val_pct = float(ef.v1) / 100.0
-        if et in ATK_UP_TYPES or et in CRIT_RATE_TYPES or et in CRIT_DMG_TYPES or et in CT_RED_TYPES or et in (339, 370, 30043):
-            targets = state.alive_allies() if ef.target in (3, 25, 31, 50, 63) else [actor]
+        val_scaled = effect_value_scaled(et, ef.v1)
+        dur = ef.time if ef.time > 0 else 20
+
+        if (
+            et in ATK_UP_TYPES
+            or et in CRIT_RATE_TYPES
+            or et in CRIT_DMG_TYPES
+            or et in CT_RED_TYPES
+            or et in WEIGHT_UP_TYPES
+            or et in DMG_TAKEN_DOWN_TYPES
+            or et in EX_RATE_BUFF_TYPES
+            or et == 30043
+        ):
+            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
             for ally in targets:
-                ally.add_buff(et, val_pct, ef.time if ef.time > 0 else 20)
+                ally.add_buff(et, val_scaled, dur)
+        elif et == 335:  # Self/Ally Charge
+            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
+            for ally in targets:
+                ally.is_charge = True
+        elif et in BARRIER_TYPES:
+            if ef.v1 > 0:
+                state.player_barrier_hp = max(state.player_barrier_hp, int(state.player_max_hp * (ef.v1 / 10000.0)))
+        elif et in HEAL_TYPES:
+            heal_amt = int(state.player_max_hp * (ef.v1 / 10000.0)) if ef.v1 > 0 else 0
+            if heal_amt > 0:
+                new_hp = state.player_hp + heal_amt
+                if new_hp > state.player_max_hp:
+                    state.player_overheal += new_hp - state.player_max_hp
+                    state.player_hp = state.player_max_hp
+                else:
+                    state.player_hp = new_hp
+        elif et in STUN_RECOVERY_TYPES:
+            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
+            for ally in targets:
+                ally.is_stun = False
+                ally.stun_wt = 0
         elif et in DMG_TAKEN_UP_TYPES or et in NAMED_DEBUFF_DEFAULTS:
-            targets = state.alive_enemies() if ef.target in (4, 11, 12, 13) else [primary_target]
+            targets = resolve_enemy_targets(ef.target, primary_target, alive_enemies)
             for en in targets:
-                en.add_buff(et, val_pct, ef.time if ef.time > 0 else 20)
-        elif et in (201, 705):  # NoteMove / Pull forward (plain CT integer, NOT 0.01%)
+                en.add_buff(et, val_scaled, dur)
+        elif et in PULL_FORWARD_TYPES:
             pull = abs(ef.v1) if ef.v1 != 0 else 5
-            targets = state.alive_allies() if ef.target != 0 else [u for u in state.alive_allies() if u.slot != actor.slot]
+            if et == 706:  # NoteOperateCharaCount scales with party size
+                pull = abs(ef.v1) * max(1, len(alive_allies)) if ef.v1 != 0 else 5
+            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
             for ally in targets:
                 if ally.slot != actor.slot:
                     ally.ct_pos = apply_pull_forward(ally.ct_pos, pull, ally.is_stun)
-        elif et in (713, 718):  # ExGaugeUp
-            state.player_ex = min(EX_GAUGE_CAP, state.player_ex + max(0, ef.v1))
+        elif et in EX_GAUGE_UP_TYPES:
+            ex_overflow += _add_player_ex(state, max(0, ef.v1))
+        elif et in STUN_GAUGE_DOWN_TYPES:
+            sub = max(1, ef.v1) if ef.v1 > 0 else 1
+            for en in resolve_enemy_targets(ef.target, primary_target, alive_enemies):
+                _apply_stun_hit(state, en, sub)
 
     # Pass 2: Damage segments (multi-hit increments RUSH per hit!)
     total_dmg = 0
     for ef in skill.effects:
         et = ef.effect_type
         if et in ATTACK_EFFECT_TYPES:
-            hits = max(1, ef.v2) if et in (101, 109, 114, 117, 118) else 1
+            hits = max(1, ef.v2) if et in MULTI_HIT_ATTACK_TYPES else 1
             per_hit_pct = (float(ef.v1) / 100.0) if ef.v1 > 0 else 200.0
-            targets = state.alive_enemies() if ef.target in (4, 11, 12, 13) else [primary_target]
+            targets = resolve_enemy_targets(ef.target, primary_target, alive_enemies)
             for en in targets:
                 compat = attribute_compatibility(actor.attr, en.attr, True)
                 is_crit = actor.crit_rate_total() >= 50.0
@@ -492,24 +763,49 @@ def _execute_ex_skill(
                     dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
                     total_dmg += dmg
                     _apply_enemy_damage(state, dmg)
+                    seg_out.append(
+                        SimSegmentDetail(
+                            hit_kind="Skill",
+                            attacker_slot=actor.slot,
+                            attacker_name=actor.name,
+                            target_slot=en.slot,
+                            damage=dmg,
+                            rush=state.player_rush,
+                            target_stunned=en.is_stun,
+                            brackets=_brackets_dict(b),
+                        )
+                    )
+                    if et == 107:  # StunAttack reduces stun stars per hit
+                        _apply_stun_hit(state, en, max(1, ef.v2))
 
-    # Pass 3: Knockback / Forced Move / Forced Stun (apply AFTER damage per TSK rules!)
+    # Pass 3: Knockback / Warp / Forced Move / Forced Stun (apply AFTER damage per TSK rules!)
     for ef in skill.effects:
         et = ef.effect_type
-        if et in (200, 204):  # KnockBack
+        if et in KNOCKBACK_TYPES:
             kb_base = ef.v1 if ef.v1 > 0 else 5
-            compat = attribute_compatibility(actor.attr, primary_target.attr, True)
-            kb = compute_knockback(kb_base, compat, primary_target.weight, 0.0, primary_target.is_charge)
-            primary_target.ct_pos = clamp_ct(primary_target.ct_pos + kb)
-        elif et == 203:  # ForceMove
-            primary_target.ct_pos = apply_forced_push_back(primary_target.ct_pos, max(1, ef.v1))
+            for en in resolve_enemy_targets(ef.target, primary_target, alive_enemies):
+                compat = attribute_compatibility(actor.attr, en.attr, True)
+                kb = compute_knockback(kb_base, compat, en.weight, en.weight_mod_pct(), en.is_charge)
+                en.ct_pos = clamp_ct(en.ct_pos + kb)
+        elif et in FORCE_MOVE_TYPES:
+            for en in resolve_enemy_targets(ef.target, primary_target, alive_enemies):
+                en.ct_pos = apply_forced_push_back(en.ct_pos, max(1, ef.v1))
+        elif et in WARP_TYPES:
+            if et == 205 and alive_enemies:  # WarpToRearmostEnemy
+                rear = max(e.ct_pos for e in alive_enemies)
+                for en in resolve_enemy_targets(ef.target, primary_target, alive_enemies):
+                    en.ct_pos = clamp_ct(rear)
+            elif ef.v1 > 0:
+                for en in resolve_enemy_targets(ef.target, primary_target, alive_enemies):
+                    en.ct_pos = clamp_ct(ef.v1)
         elif et == 405:  # ForceStun (applies AFTER trigger skill damage)
-            if not primary_target.is_stun:
-                primary_target.is_stun = True
-                primary_target.stun_wt = compute_stun_duration_ct(primary_target.is_boss, primary_target.stun_count)
-                primary_target.stun_count += 1
+            for en in resolve_enemy_targets(ef.target, primary_target, alive_enemies):
+                if not en.is_stun:
+                    en.is_stun = True
+                    en.stun_wt = compute_stun_duration_ct(en.is_boss, en.stun_count)
+                    en.stun_count += 1
 
-    return total_dmg
+    return total_dmg, ex_overflow
 
 
 def apply_player_decision(
@@ -517,6 +813,7 @@ def apply_player_decision(
     decision: ActionDecision,
     recorded_base_cts: Optional[List[int]] = None,
     base_ct_mode: str = "avg",
+    recorded_return_cts: Optional[List[int]] = None,
 ) -> BattleState:
     """Execute one player decision at the current 0 CT arrival on a cloned or live BattleState."""
     arrived = state.arrived_allies()
@@ -525,15 +822,21 @@ def apply_player_decision(
 
     enemies = state.alive_enemies()
     if not enemies:
-        state.done = True
-        state.result = "WIN"
-        return state
+        if not _try_advance_wave(state):
+            return state
+        enemies = state.alive_enemies()
 
     target = next((e for e in enemies if e.slot == decision.target_slot), enemies[0])
+    ex_before = state.player_ex
+    step_ex_overflow = 0
     turn_dmg = 0
+    segs: List[SimSegmentDetail] = []
+    buffs_snapshot = {
+        u.slot: [(b.skill_type, b.value, b.rem_ct) for b in u.buffs]
+        for u in arrived
+    }
 
     if decision.kind == "UNISON_WAIT":
-        # Hold arrived allies at 0 CT to wait for the next ally; advance 1 CT directly
         for u in arrived:
             u.is_waiting_unison = True
         state.ct += 1
@@ -547,21 +850,57 @@ def apply_player_decision(
                     u.stun_wt = 0
             elif u.ct_pos > 0:
                 u.ct_pos -= 1
-            u.tick_buffs()
+            expired = u.tick_buffs()
+            if u.is_player and expired:
+                for b in expired:
+                    state.recent_expirations.append((state.ct, u.slot, b.skill_type, b.value))
         for u in arrived:
             u.is_waiting_unison = False
-        state.history.append(SimStepLog(state.ct, decision, 0, state.player_rush, state.player_ex, state.enemy_hp))
+        state.history.append(
+            SimStepLog(
+                ct=state.ct,
+                decision=decision,
+                damage_dealt=0,
+                rush_after=state.player_rush,
+                ex_after=state.player_ex,
+                enemy_hp_after=state.enemy_hp,
+                wave=state.wave,
+                ex_before=ex_before,
+                ex_overflow=0,
+                actor_slots=[u.slot for u in arrived],
+                active_buffs_summary=buffs_snapshot,
+            )
+        )
         return state
 
     if decision.kind == "CHARGE":
         charge_cts = [u.charge_wt for u in arrived]
         retreat = compute_charge_retreat_ct(charge_cts, 0.0)
+        ret_map: Dict[int, int] = {}
         for u in arrived:
             u.is_charge = True
             u.ct_pos = retreat
-            # Charge EX gain = ceil((100 + ex_up) / 1.5)
-            state.player_ex = min(EX_GAUGE_CAP, state.player_ex + compute_ex_gain(u.ex_rate, u.ex_rate_buff_sum(), 1.5))
-        state.history.append(SimStepLog(state.ct, decision, 0, state.player_rush, state.player_ex, state.enemy_hp))
+            ret_map[u.slot] = retreat
+            step_ex_overflow += _add_player_ex(
+                state,
+                compute_ex_gain(u.ex_rate, u.ex_rate_buff_sum(), EX_DIVISORS.get("charge", 1.5)),
+            )
+        state.history.append(
+            SimStepLog(
+                ct=state.ct,
+                decision=decision,
+                damage_dealt=0,
+                rush_after=state.player_rush,
+                ex_after=state.player_ex,
+                enemy_hp_after=state.enemy_hp,
+                wave=state.wave,
+                ex_before=ex_before,
+                ex_overflow=step_ex_overflow,
+                actor_slots=[u.slot for u in arrived],
+                return_cts=ret_map,
+                active_buffs_summary=buffs_snapshot,
+            )
+        )
         return state
 
     # ATTACK (+ optional EX1 / EX2 per actor in Unison order: leader first, then left-to-right)
@@ -580,7 +919,9 @@ def apply_player_decision(
             is_critical=is_crit,
             crit_dmg_buff_pct=actor.crit_dmg_pct(),
             compatibility=compat,
+            adv_dmg_buff_pct=actor.passive_adv_dmg_pct,
             target_stunned=target.is_stun,
+            stun_dmg_buff_pct=actor.passive_stun_dmg_pct,
             dmg_taken_up_pct=target.dmg_taken_up_pct(),
             dmg_taken_down_pct=target.dmg_taken_down_pct(),
             named_debuff_pct=target.named_debuff_pct(),
@@ -591,17 +932,27 @@ def apply_player_decision(
         norm_dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
         turn_dmg += norm_dmg
         _apply_enemy_damage(state, norm_dmg)
+        segs.append(
+            SimSegmentDetail(
+                hit_kind="Normal",
+                attacker_slot=actor.slot,
+                attacker_name=actor.name,
+                target_slot=target.slot,
+                damage=norm_dmg,
+                rush=state.player_rush,
+                target_stunned=target.is_stun,
+                brackets=_brackets_dict(b),
+            )
+        )
 
-        # Stun reduction (-1*, DEF normal attack -2*)
+        # Mid-Unison stun break: normal attack reduces stun (-1*, DEF -2*) so subsequent actors/EX/Unison hit stunned!
         _apply_stun_hit(state, target, 2 if actor.role == 4 else 1)
 
-        # Normal attack knockback
-        kb = compute_knockback(NORMAL_ATTACK_BASE_KB, compat, target.weight, 0.0, target.is_charge)
+        kb = compute_knockback(NORMAL_ATTACK_BASE_KB, compat, target.weight, target.weight_mod_pct(), target.is_charge)
         target.ct_pos = clamp_ct(target.ct_pos + kb)
 
-        # Normal / Charged attack EX gain
-        divisor = 3.0 if actor.is_charge else 3.75
-        state.player_ex = min(EX_GAUGE_CAP, state.player_ex + compute_ex_gain(actor.ex_rate, actor.ex_rate_buff_sum(), divisor))
+        divisor = EX_DIVISORS.get("charged_attack", 3.0) if actor.is_charge else EX_DIVISORS.get("normal", 3.75)
+        step_ex_overflow += _add_player_ex(state, compute_ex_gain(actor.ex_rate, actor.ex_rate_buff_sum(), divisor))
 
         # 2. Optional EX1 / EX2 (auto-downgrades EX2 -> EX1 if insufficient EX)
         ex_choice = decision.ex_choices.get(actor.slot, 0)
@@ -612,14 +963,16 @@ def apply_player_decision(
             elif len(actor.skills) >= 1 and state.player_ex >= actor.skills[0].cost_ex:
                 chosen_skill = actor.skills[0]
             if chosen_skill is not None:
-                turn_dmg += _execute_ex_skill(state, actor, chosen_skill, target)
+                ex_dmg, ovf = _execute_ex_skill(state, actor, chosen_skill, target, ordered, segs)
+                turn_dmg += ex_dmg
+                step_ex_overflow += ovf
 
         actor.is_charge = False
 
     # 3. Unison Attack if 2+ allies acted together
     if is_unison:
         uni_count = len(ordered)
-        state.player_ex = min(EX_GAUGE_CAP, state.player_ex + compute_unison_ex_gain(uni_count))
+        step_ex_overflow += _add_player_ex(state, compute_unison_ex_gain(uni_count))
         alive_e = state.alive_enemies()
         party_atk = sum(u.battle_atk() for u in ordered)
         per_e_atk = (party_atk * unison_party_mod(uni_count)) / max(1, len(alive_e))
@@ -632,7 +985,9 @@ def apply_player_decision(
                 skill_base_pct=100.0,
                 is_critical=False,
                 compatibility=compat,
+                adv_dmg_buff_pct=leader.passive_adv_dmg_pct,
                 target_stunned=en.is_stun,
+                stun_dmg_buff_pct=leader.passive_stun_dmg_pct,
                 dmg_taken_up_pct=en.dmg_taken_up_pct(),
                 dmg_taken_down_pct=en.dmg_taken_down_pct(),
                 named_debuff_pct=en.named_debuff_pct(),
@@ -643,27 +998,66 @@ def apply_player_decision(
             uni_dmg = compute_damage(per_e_atk, b, EXPECTED_ROLL)
             turn_dmg += uni_dmg
             _apply_enemy_damage(state, uni_dmg)
+            segs.append(
+                SimSegmentDetail(
+                    hit_kind="Unison",
+                    attacker_slot=leader.slot,
+                    attacker_name=leader.name,
+                    target_slot=en.slot,
+                    damage=uni_dmg,
+                    rush=state.player_rush,
+                    target_stunned=en.is_stun,
+                    brackets=_brackets_dict(b),
+                )
+            )
             _apply_stun_hit(state, en, uni_count - 1)
-            ukb = compute_unison_knockback(uni_count, compat, en.weight, 0.0, len(alive_e))
+            ukb = compute_unison_knockback(uni_count, compat, en.weight, en.weight_mod_pct(), len(alive_e))
             en.ct_pos = clamp_ct(en.ct_pos + ukb)
 
-    # 4. Return CT for all acted allies
+    # 4. Return CT for all acted allies (deterministic recorded return_ct takes precedence when replaying)
+    ret_map = {}
     for actor in ordered:
-        base_ct, state.rng_cursor = sample_base_ct(actor, recorded_base_cts, state.rng_cursor, base_ct_mode)
-        actor.ct_pos = compute_return_ct(base_ct, actor.ct_reduction_pct())
+        if recorded_return_cts and state.return_ct_cursor < len(recorded_return_cts):
+            actor.ct_pos = clamp_ct(recorded_return_cts[state.return_ct_cursor])
+            state.return_ct_cursor += 1
+            if recorded_base_cts and state.rng_cursor < len(recorded_base_cts):
+                state.rng_cursor += 1
+        else:
+            base_ct, state.rng_cursor = sample_base_ct(actor, recorded_base_cts, state.rng_cursor, base_ct_mode)
+            actor.ct_pos = compute_return_ct(base_ct, actor.ct_reduction_pct())
+        ret_map[actor.slot] = actor.ct_pos
 
     if turn_dmg > state.max_turn_damage:
         state.max_turn_damage = turn_dmg
 
     if state.enemy_hp <= 0:
-        state.done = True
-        state.result = "WIN"
+        _try_advance_wave(state)
 
-    state.history.append(SimStepLog(state.ct, decision, turn_dmg, state.player_rush, state.player_ex, state.enemy_hp))
+    state.history.append(
+        SimStepLog(
+            ct=state.ct,
+            decision=decision,
+            damage_dealt=turn_dmg,
+            rush_after=state.player_rush,
+            ex_after=state.player_ex,
+            enemy_hp_after=state.enemy_hp,
+            wave=state.wave,
+            ex_before=ex_before,
+            ex_overflow=step_ex_overflow,
+            actor_slots=[u.slot for u in ordered],
+            return_cts=ret_map,
+            active_buffs_summary=buffs_snapshot,
+            segments=segs,
+        )
+    )
     return state
 
 
-def step_until_player_decision(state: BattleState, base_ct_mode: str = "avg") -> None:
+def step_until_player_decision(
+    state: BattleState,
+    base_ct_mode: str = "avg",
+    recorded_enemy_return_cts: Optional[List[int]] = None,
+) -> None:
     """Advance ticks, automatically resolving enemy turns and Rumbles, until player input is needed or battle ends."""
     guard = 0
     while not state.done and guard < 400:
@@ -676,149 +1070,169 @@ def step_until_player_decision(state: BattleState, base_ct_mode: str = "avg") ->
         if p_arr and e_arr:
             resolve_rumble(state)
         elif e_arr:
-            resolve_enemy_turn(state, base_ct_mode=base_ct_mode)
+            resolve_enemy_turn(state, base_ct_mode=base_ct_mode, recorded_enemy_return_cts=recorded_enemy_return_cts)
         elif p_arr:
             return
 
 
-def build_initial_state_from_jsonl(events: List[dict]) -> Tuple[BattleState, List[int]]:
-    """Build deterministic initial BattleState and recorded sampled_base_ct sequence from JSONL events."""
-    # Use the latest battle_start event (e.g. updated with Rocket Start / TimeLimitCt)
-    starts = [e for e in events if e.get("type") == "battle_start"]
-    if not starts:
-        raise ValueError("JSONL missing battle_start event")
-    start = starts[-1]
-
-    # Prefer the first tick_snapshot after QTE/Move where enemy HP is actually populated (> 0)
-    tick_events = [e for e in events if e.get("type") == "tick_snapshot"]
-    first_tick = next(
-        (e for e in tick_events if e.get("phase") == "AfterQTE" and int(e.get("enemy_team", {}).get("hp", 0) or 0) > 0),
-        None,
-    )
-    if first_tick is None:
-        first_tick = next(
-            (e for e in tick_events if int(e.get("enemy_team", {}).get("hp", 0) or 0) > 0),
-            tick_events[0] if tick_events else None,
-        )
-
-    limit_ct = int(start.get("time_limit_ct", 180) or 180)
-    # Infer CT limit from stage_name like "上級：30CT" if battle_start predated WaveInitialize
-    stage_nm = str(start.get("stage_name", ""))
-    if limit_ct == 180 and "CT" in stage_nm:
-        import re
-        m_ct = re.search(r"(\d+)\s*CT", stage_nm)
-        if m_ct:
-            limit_ct = int(m_ct.group(1))
-
-    state = BattleState(
-        ct=0,
-        max_ct=limit_ct,
-        boost_pct=float(start.get("boost_setting", 0) or 0),
-        player_hp=int(start.get("player_team_max_hp", 50000) or 50000),
-        player_max_hp=int(start.get("player_team_max_hp", 50000) or 50000),
-        enemy_hp=int(start.get("enemy_team_max_hp", 1000000) or 1000000),
-        enemy_max_hp=int(start.get("enemy_team_max_hp", 1000000) or 1000000),
-        player_ex=int(start.get("player_init_ex", 100) or 100),
-    )
-
-    rocket_adv = int(start.get("rocket_start_advance", 3) or 3)
-
-    def _parse_unit(raw: dict, is_player: bool) -> SimUnit:
-        active_skills: List[SimSkill] = []
-        fastest_lock = False
-        adv_dmg_pct = 0.0
-        stun_dmg_pct = 0.0
-        for sk in raw.get("skills", []):
-            cost_ex = int(sk.get("cost_ex", 100))
-            effs = [
-                SimEffect(
-                    effect_type=int(ef.get("type", 0)),
-                    v1=int(ef.get("v1", 0)),
-                    v2=int(ef.get("v2", 0)),
-                    v3=int(ef.get("v3", 0)),
-                    time=int(ef.get("time", 0)),
-                    target=int(ef.get("target", 0)),
+def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
+    sim_skills: List[SimSkill] = []
+    for sk in lu.active_skills[:2]:
+        ov = overrides.get(sk.skill_id)
+        if ov:
+            effs: List[SimEffect] = []
+            for pe in ov.get("pre_effects", []):
+                effs.append(
+                    SimEffect(
+                        effect_type=int(pe.get("skill_type", 300)),
+                        v1=int(round(float(pe.get("value", 0)) * 100)),
+                        time=int(pe.get("duration_ct", 20)),
+                        target=1 if pe.get("target_scope") == "self" else 3,
+                    )
                 )
-                for ef in sk.get("effects", [])
-            ]
-            # Real TSK battle_start marks passives & enchants with cost_ex == -1
-            if cost_ex < 0:
-                for ef in effs:
-                    if ef.effect_type == 3005 and ef.v1 >= 100:  # EnchantCtLottery (行動CT最速値抽選)
-                        fastest_lock = True
-                    elif ef.effect_type in (2000, 3003):  # AdvantagDamageUpType (0.01% units)
-                        adv_dmg_pct += ef.v1 / 100.0
-                    elif ef.effect_type in (3004, 30013):  # StunDamageUp (0.01% units)
-                        stun_dmg_pct += ef.v1 / 100.0
-                continue
-            active_skills.append(
+            if ov.get("skill_rate_pct", 0) > 0:
+                hits = int(ov.get("hits", 1))
+                effs.append(
+                    SimEffect(
+                        effect_type=101 if hits > 1 else 100,
+                        v1=int(round(float(ov["skill_rate_pct"]) * 100)),
+                        v2=hits,
+                        target=4 if ov.get("target_scope") == "aoe_all" else 2,
+                    )
+                )
+            for po in ov.get("post_effects", []):
+                if po.get("kind") == "knockback":
+                    effs.append(SimEffect(effect_type=200, v1=int(po.get("value", 5)), target=2))
+            sim_skills.append(
                 SimSkill(
-                    skill_id=int(sk.get("id", 0)),
-                    name=str(sk.get("name", "")),
-                    cost_ex=cost_ex,
-                    cool_time=int(sk.get("cd", 0)),
+                    skill_id=sk.skill_id,
+                    name=ov.get("name", sk.name),
+                    cost_ex=int(ov.get("ex_cost", sk.cost_ex)),
+                    cool_time=sk.cool_time,
                     effects=effs,
                 )
             )
-        min_wt = int(raw.get("min_wt", 12) or 12)
-        max_wt = int(raw.get("max_wt", max(min_wt, 15)) or max(min_wt, 15))
-        init_min = int(raw.get("init_min_wt", min_wt) or min_wt)
-        init_pos = clamp_ct(max(1, init_min - (rocket_adv if is_player else 0)))
-        return SimUnit(
-            slot=int(raw.get("slot", 0)),
-            is_player=is_player,
-            unit_id=int(raw.get("unit_id", 0)),
-            name=str(raw.get("name", f"Unit#{raw.get('slot', 0)}")),
-            attr=int(raw.get("attr", 0)),
-            role=int(raw.get("role", 0)),
-            base_atk=int(raw.get("atk", 3000) or 3000),
-            crit_rate=int(raw.get("crit", 20) or 20),
-            min_wt=min_wt,
-            max_wt=max_wt,
-            charge_wt=int(raw.get("charge_wt", 9) or 9),
-            weight=int(raw.get("weight", 30) or 30),
-            ex_rate=int(raw.get("ex_rate", 0) or 0),
-            ct_pos=init_pos,
-            fastest_ct_lock=fastest_lock,
-            passive_adv_dmg_pct=adv_dmg_pct,
-            passive_stun_dmg_pct=stun_dmg_pct,
-            skills=active_skills[:2],  # Base EX1 + EX2
+        else:
+            sim_skills.append(
+                SimSkill(
+                    skill_id=sk.skill_id,
+                    name=sk.name,
+                    cost_ex=sk.cost_ex,
+                    cool_time=sk.cool_time,
+                    effects=[
+                        SimEffect(
+                            effect_type=ef.effect_type,
+                            v1=ef.v1,
+                            v2=ef.v2,
+                            v3=ef.v3,
+                            time=ef.time,
+                            target=ef.target,
+                            target_val=ef.target_val,
+                            target_val2=ef.target_val2,
+                        )
+                        for ef in sk.effects
+                    ],
+                )
+            )
+
+    return SimUnit(
+        slot=lu.slot,
+        is_player=lu.is_player,
+        unit_id=lu.unit_id,
+        name=lu.name,
+        attr=lu.attr,
+        camp=lu.camp,
+        role=lu.role,
+        base_atk=lu.attack,
+        crit_rate=lu.critical,
+        min_wt=lu.min_wt,
+        max_wt=lu.max_wt,
+        charge_wt=lu.charge_wt,
+        weight=lu.weight,
+        ex_rate=lu.ex_rate,
+        is_boss=lu.is_boss,
+        ct_pos=lu.init_ct_pos,
+        fastest_ct_lock=lu.fastest_ct_lock,
+        passive_adv_dmg_pct=lu.passive_adv_dmg_pct,
+        passive_stun_dmg_pct=lu.passive_stun_dmg_pct,
+        skills=sim_skills,
+    )
+
+
+def build_state_from_roster(roster: LoadedRoster, overrides: Optional[Dict[int, dict]] = None) -> BattleState:
+    ovs = overrides if overrides is not None else load_skill_overrides()
+    allies = [_to_sim_unit(u, ovs) for u in roster.allies]
+
+    wave_specs: List[WaveSpec] = []
+    for lw in roster.waves:
+        wave_specs.append(
+            WaveSpec(
+                wave=lw.wave,
+                is_boss=lw.is_boss,
+                enemy_hp=lw.enemy_team_hp,
+                enemy_max_hp=lw.enemy_team_max_hp,
+                enemy_stun_gauge=lw.enemy_stun_gauge,
+                enemy_base_ex=lw.enemy_base_ex,
+                enemies=[_to_sim_unit(e, ovs) for e in lw.enemies],
+            )
         )
 
-    state.allies = [_parse_unit(u, True) for u in start.get("allies", [])]
-    state.enemies = [_parse_unit(u, False) for u in start.get("enemies", [])]
+    w0 = wave_specs[0] if wave_specs else WaveSpec(1, False, 1000000, 1000000, 8, 0, [])
+    return BattleState(
+        ct=0,
+        max_ct=roster.time_limit_ct,
+        wave=w0.wave,
+        boost_pct=roster.boost_pct,
+        player_hp=roster.player_team_max_hp,
+        player_max_hp=roster.player_team_max_hp,
+        enemy_hp=w0.enemy_hp,
+        enemy_max_hp=w0.enemy_max_hp,
+        player_ex=roster.player_init_ex,
+        enemy_ex=w0.enemy_base_ex,
+        enemy_stun_gauge=w0.enemy_stun_gauge,
+        enemy_max_stun_gauge=w0.enemy_stun_gauge,
+        allies=allies,
+        enemies=[e.clone() for e in w0.enemies],
+        pending_waves=wave_specs[1:],
+    )
 
-    # Overlay exact initial positions / team HP / EX / Stun from first tick_snapshot when available
-    if first_tick is not None:
-        pt = first_tick.get("player_team", {})
-        et = first_tick.get("enemy_team", {})
-        if pt.get("max_hp", 0) > 0:
-            state.player_max_hp = int(pt["max_hp"])
-            state.player_hp = int(pt.get("hp", state.player_max_hp))
-        if pt.get("ex", None) is not None:
-            state.player_ex = int(pt["ex"])
-        if et.get("max_hp", 0) > 0:
-            state.enemy_max_hp = int(et["max_hp"])
-            state.enemy_hp = int(et.get("hp", state.enemy_max_hp))
-        if et.get("max_stun", 0) > 0:
-            state.enemy_max_stun_gauge = int(et["max_stun"])
-            state.enemy_stun_gauge = int(et.get("stun", state.enemy_max_stun_gauge))
 
-        tick_units = first_tick.get("units", [])
-        for tu in tick_units:
-            pool = state.allies if tu.get("is_player") else state.enemies
-            match = next((x for x in pool if x.slot == tu.get("slot")), None)
-            if match is not None:
-                match.ct_pos = clamp_ct(int(tu.get("ct_pos", match.ct_pos)))
-                if tu.get("base_atk", 0) > 0:
-                    match.base_atk = int(tu["base_atk"])
-                match.is_boss = bool(tu.get("boss", False))
+def extract_recorded_ct_streams(events: List[dict]) -> Tuple[List[int], List[int], List[int]]:
+    """
+    Extract deterministic CT streams from action_commit events:
+      - player_base_cts   : sampled_base_ct values
+      - player_return_cts : authoritative post-reduction return_ct values
+      - enemy_return_cts  : enemy DeployNote return_ct values (v0.1.5+)
+    """
+    by_seq: Dict[int, dict] = {}
+    for ev in events:
+        if ev.get("type") == "action_commit":
+            by_seq[int(ev.get("seq", 0))] = ev
 
-    recorded_base_cts: List[int] = []
-    for e in events:
-        if e.get("type") == "action_commit":
-            for v in e.get("sampled_base_ct", []):
+    p_base: List[int] = []
+    p_ret: List[int] = []
+    e_ret: List[int] = []
+    for seq in sorted(by_seq.keys()):
+        ev = by_seq[seq]
+        cmd = str(ev.get("command", ""))
+        is_player = ev.get("is_player", True) and cmd != "EnemyDeploy"
+        if is_player:
+            for v in ev.get("sampled_base_ct", []) or []:
                 if isinstance(v, int) and v > 0:
-                    recorded_base_cts.append(v)
+                    p_base.append(v)
+            for v in ev.get("return_ct", []) or []:
+                if isinstance(v, int) and v > 0:
+                    p_ret.append(v)
+        else:
+            for v in ev.get("return_ct", []) or []:
+                if isinstance(v, int) and v > 0:
+                    e_ret.append(v)
+    return p_base, p_ret, e_ret
 
-    return state, recorded_base_cts
+
+def build_initial_state_from_jsonl(events: List[dict]) -> Tuple[BattleState, List[int]]:
+    """Build deterministic initial BattleState and recorded sampled_base_ct sequence from JSONL events."""
+    roster = load_roster_from_events(events)
+    state = build_state_from_roster(roster)
+    p_base, _p_ret, _e_ret = extract_recorded_ct_streams(events)
+    return state, p_base

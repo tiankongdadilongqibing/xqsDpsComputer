@@ -322,7 +322,7 @@ public sealed class BattleSessionStore
             if (action.ActorSlots != null && action.ActorSlots.Count >= 2 && action.CommandKind == "Attack")
                 _unisonCount++;
 
-            if (action.ActorUnitId != 0 || !string.IsNullOrEmpty(action.ActorName))
+            if (action.IsPlayer && (action.ActorUnitId != 0 || !string.IsNullOrEmpty(action.ActorName)))
             {
                 var st = GetOrCreateUnitStatsLocked(true, action.LeaderSlot, action.ActorUnitId, action.ActorName);
                 st.ActionCount++;
@@ -341,7 +341,12 @@ public sealed class BattleSessionStore
         lock (_lock)
         {
             if (!_inBattle || _actions.Count == 0) return;
-            var last = _actions[_actions.Count - 1];
+            ActionCommitRecord last = null;
+            for (int i = _actions.Count - 1; i >= 0; i--)
+            {
+                if (_actions[i].IsPlayer) { last = _actions[i]; break; }
+            }
+            if (last == null) return;
             last.SampledBaseCt.Add(sampledBaseCt);
             last.ReturnCt.Add(finalReturnCt);
             // Emit updated action record with sampled baseCT for deterministic offline replay

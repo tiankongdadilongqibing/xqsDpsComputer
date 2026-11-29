@@ -71,6 +71,38 @@ public static class CtTimelinePolicy
     }
 
     /// <summary>
+    /// Infer the pre-reduction sampled baseCT in [minWt, maxWt] from the observed post-reduction
+    /// landing CT (GetNoteCount) and active CT reduction %. Used by DeployNote because TSKBattleNote.CT
+    /// holds the global turn count rather than the rolled baseCT.
+    /// </summary>
+    public static int InferSampledBaseCt(int finalReturnCt, double ctReductionPercentSum, int minWt, int maxWt)
+    {
+        int lo = minWt > 0 ? minWt : finalReturnCt;
+        int hi = maxWt >= lo ? maxWt : lo;
+        if (Math.Abs(ctReductionPercentSum) < 1e-6)
+        {
+            if (finalReturnCt >= lo && finalReturnCt <= hi) return finalReturnCt;
+            return Math.Max(1, finalReturnCt);
+        }
+
+        for (int cand = lo; cand <= hi; cand++)
+        {
+            if (ComputeReturnCt(cand, ctReductionPercentSum) == finalReturnCt)
+                return cand;
+        }
+
+        double factor = (100.0 - ctReductionPercentSum) / 100.0;
+        if (factor > 0.05)
+        {
+            int approx = (int)Math.Round(finalReturnCt / factor);
+            if (approx < lo) return lo;
+            if (approx > hi) return hi;
+            return approx;
+        }
+        return lo;
+    }
+
+    /// <summary>
     /// Note forward pull (ノーツ前方移動):
     /// Cannot pull directly to 0 CT (minimum 1 CT); stunned units cannot be pulled.
     /// </summary>

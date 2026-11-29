@@ -45,6 +45,28 @@ public static class JsonlSerializer
         sb.Append(",\"allies\":"); AppendUnitInitList(sb, info.Allies);
         sb.Append(",\"enemies\":"); AppendUnitInitList(sb, info.Enemies);
         sb.Append(",\"sisters\":"); AppendUnitInitList(sb, info.Sisters);
+        if (info.Waves != null && info.Waves.Count > 0)
+        {
+            sb.Append(",\"waves\":[");
+            for (int i = 0; i < info.Waves.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var w = info.Waves[i];
+                sb.Append("{\"wave\":").Append(w.Wave)
+                  .Append(",\"is_boss\":").Append(JsonText.Bool(w.IsBoss))
+                  .Append(",\"enemy_hp\":").Append(w.EnemyTeamHp)
+                  .Append(",\"enemy_max_hp\":").Append(w.EnemyTeamMaxHp)
+                  .Append(",\"enemy_stun\":").Append(w.EnemyStunGauge)
+                  .Append(",\"enemy_keys\":[");
+                for (int j = 0; j < w.EnemyUnitKeys.Count; j++)
+                {
+                    if (j > 0) sb.Append(',');
+                    sb.Append(JsonText.Q(w.EnemyUnitKeys[j]));
+                }
+                sb.Append("]}");
+            }
+            sb.Append(']');
+        }
         sb.Append('}');
         return sb.ToString();
     }
@@ -93,6 +115,7 @@ public static class JsonlSerializer
         sb.Append(",\"seq\":").Append(a.Seq);
         sb.Append(",\"ct\":").Append(a.Ct);
         sb.Append(",\"wave\":").Append(a.Wave);
+        if (!a.IsPlayer) sb.Append(",\"is_player\":false");
         sb.Append(",\"command\":").Append(JsonText.Q(a.CommandKind));
         sb.Append(",\"leader_slot\":").Append(a.LeaderSlot);
         sb.Append(",\"target_slot\":").Append(a.TargetSlot);
@@ -273,11 +296,13 @@ public static class JsonlSerializer
                 if (i > 0) sb.Append(',');
                 var u = list[i];
                 sb.Append("{\"slot\":").Append(u.SlotIndex)
-                  .Append(",\"is_player\":").Append(JsonText.Bool(u.IsPlayer))
-                  .Append(",\"unit_id\":").Append(u.UnitId)
+                  .Append(",\"is_player\":").Append(JsonText.Bool(u.IsPlayer));
+                if (!string.IsNullOrEmpty(u.UnitKey)) sb.Append(",\"unit_key\":").Append(JsonText.Q(u.UnitKey));
+                sb.Append(",\"unit_id\":").Append(u.UnitId)
                   .Append(",\"name\":").Append(JsonText.Q(u.Name))
-                  .Append(",\"attr\":").Append(u.AttrType)
-                  .Append(",\"role\":").Append(u.Role)
+                  .Append(",\"attr\":").Append(u.AttrType);
+                if (u.Camp != 0) sb.Append(",\"camp\":").Append(u.Camp);
+                sb.Append(",\"role\":").Append(u.Role)
                   .Append(",\"atk_kind\":").Append(u.AttackKind)
                   .Append(",\"hp\":").Append(u.Hp)
                   .Append(",\"atk\":").Append(u.Attack)
@@ -289,8 +314,9 @@ public static class JsonlSerializer
                   .Append(",\"charge_wt\":").Append(u.ChargeWt)
                   .Append(",\"weight\":").Append(u.Weight)
                   .Append(",\"init_ex\":").Append(u.InitExGauge)
-                  .Append(",\"ex_rate\":").Append(u.ExGaugeRate)
-                  .Append(",\"down_rec\":").Append(u.DownRecoveryTime)
+                  .Append(",\"ex_rate\":").Append(u.ExGaugeRate);
+                if (u.InitSisterGauge != 0) sb.Append(",\"init_sister_gauge\":").Append(u.InitSisterGauge);
+                sb.Append(",\"down_rec\":").Append(u.DownRecoveryTime)
                   .Append(",\"skills\":[");
                 for (int j = 0; j < u.Skills.Count; j++)
                 {
@@ -309,12 +335,21 @@ public static class JsonlSerializer
                         sb.Append("{\"type\":").Append(ef.EffectType)
                           .Append(",\"v1\":").Append(ef.Value1)
                           .Append(",\"v2\":").Append(ef.Value2)
-                          .Append(",\"v3\":").Append(ef.Value3)
-                          .Append(",\"time\":").Append(ef.Time)
+                          .Append(",\"v3\":").Append(ef.Value3);
+                        if (ef.Value4 != 0) sb.Append(",\"v4\":").Append(ef.Value4);
+                        if (ef.Value5 != 0) sb.Append(",\"v5\":").Append(ef.Value5);
+                        sb.Append(",\"time\":").Append(ef.Time)
                           .Append(",\"time_type\":").Append(ef.TimeType)
                           .Append(",\"target\":").Append(ef.TargetType)
-                          .Append(",\"target_val\":").Append(ef.TargetValue)
-                          .Append('}');
+                          .Append(",\"target_val\":").Append(ef.TargetValue);
+                        if (ef.TargetValue2 != 0) sb.Append(",\"target_val2\":").Append(ef.TargetValue2);
+                        if (ef.TargetValue3 != 0) sb.Append(",\"target_val3\":").Append(ef.TargetValue3);
+                        if (ef.ApplyType != 0) sb.Append(",\"apply_type\":").Append(ef.ApplyType);
+                        if (ef.ApplyRate != 0) sb.Append(",\"apply_rate\":").Append(ef.ApplyRate);
+                        if (ef.ApplyValue1 != 0) sb.Append(",\"apply_v1\":").Append(ef.ApplyValue1);
+                        if (ef.ApplyValue2 != 0) sb.Append(",\"apply_v2\":").Append(ef.ApplyValue2);
+                        if (ef.ApplyValue3 != 0) sb.Append(",\"apply_v3\":").Append(ef.ApplyValue3);
+                        sb.Append('}');
                     }
                     sb.Append("]}");
                 }

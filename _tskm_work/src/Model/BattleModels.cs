@@ -103,7 +103,8 @@ public sealed class ActionCommitRecord
     public int Seq;
     public int Ct;
     public int Wave;
-    public string CommandKind = ""; // Attack | Charge | Unison | Ex1 | Ex2 | Sister
+    public bool IsPlayer = true;
+    public string CommandKind = ""; // Attack | Charge | Unison | Ex1 | Ex2 | Sister | EnemyDeploy
     public int LeaderSlot;
     public int TargetSlot;
     public int ExSkillIndex; // 0=normal, 1=EX1, 2=EX2
@@ -171,9 +172,11 @@ public sealed class UnitInitialInfo
 {
     public int SlotIndex;
     public bool IsPlayer;
+    public string UnitKey = "";
     public int UnitId;
     public string Name = "";
     public int AttrType;
+    public int Camp;
     public int Role;
     public int AttackKind;
     public int Hp;
@@ -187,6 +190,7 @@ public sealed class UnitInitialInfo
     public int Weight;
     public int InitExGauge;
     public int ExGaugeRate;
+    public int InitSisterGauge;
     public int DownRecoveryTime;
     public List<SkillInitialInfo> Skills = new List<SkillInitialInfo>();
 }
@@ -207,10 +211,29 @@ public sealed class SkillEffectInitialInfo
     public int Value1;
     public int Value2;
     public int Value3;
+    public int Value4;
+    public int Value5;
     public int Time;
     public int TimeType;
     public int TargetType;
     public int TargetValue;
+    public int TargetValue2;
+    public int TargetValue3;
+    public int ApplyType;
+    public int ApplyRate;
+    public int ApplyValue1;
+    public int ApplyValue2;
+    public int ApplyValue3;
+}
+
+public sealed class WaveInitialInfo
+{
+    public int Wave;
+    public bool IsBoss;
+    public long EnemyTeamHp;
+    public long EnemyTeamMaxHp;
+    public int EnemyStunGauge;
+    public List<string> EnemyUnitKeys = new List<string>();
 }
 
 public sealed class BattleStartInfo
@@ -231,6 +254,7 @@ public sealed class BattleStartInfo
     public List<UnitInitialInfo> Allies = new List<UnitInitialInfo>();
     public List<UnitInitialInfo> Enemies = new List<UnitInitialInfo>();
     public List<UnitInitialInfo> Sisters = new List<UnitInitialInfo>();
+    public List<WaveInitialInfo> Waves = new List<WaveInitialInfo>();
 }
 
 public sealed class ReconcileSummary
