@@ -30,6 +30,7 @@ public sealed class BattleSessionStore
     private BattleSummaryInfo _lastSummary;
     private int _segmentSeq;
     private int _actionSeq;
+    private int _exDeltaSeq;
     private int _version;
 
     private long _enemyInitialHp;
@@ -50,6 +51,10 @@ public sealed class BattleSessionStore
     private int _sisterSkillCount;
     private long _overkillDamage;
     private int _hookAnomalyCount;
+    private int _totalExGained;
+    private int _totalExSpent;
+    private int _totalExOverflow;
+    private int _exOverflowCount;
     private string _liveAdvisorHint = "";
     private readonly Dictionary<string, int> _hookHits = new Dictionary<string, int>();
     private Action<string, string> _jsonlSink; // (battleRef, jsonLine)
@@ -194,6 +199,7 @@ public sealed class BattleSessionStore
             _hookHits.Clear();
             _segmentSeq = 0;
             _actionSeq = 0;
+            _exDeltaSeq = 0;
 
             _enemyInitialHp = info.EnemyTeamMaxHp;
             _enemyLastHp = info.EnemyTeamMaxHp;
@@ -213,6 +219,10 @@ public sealed class BattleSessionStore
             _sisterSkillCount = 0;
             _overkillDamage = 0;
             _hookAnomalyCount = 0;
+            _totalExGained = 0;
+            _totalExSpent = 0;
+            _totalExOverflow = 0;
+            _exOverflowCount = 0;
             _liveAdvisorHint = "";
 
             EmitLocked(bref, Output.JsonlSerializer.SerializeBattleStart(info));
@@ -322,6 +332,37 @@ public sealed class BattleSessionStore
             && a.ExGauge == b.ExGauge && a.MaxExGauge == b.MaxExGauge
             && a.RushCount == b.RushCount
             && a.WeakIsWarning == b.WeakIsWarning && a.WeakGaugeValue == b.WeakGaugeValue;
+    }
+
+    public void RecordExDelta(ExDeltaRecord rec)
+    {
+        if (rec == null) return;
+        lock (_lock)
+        {
+            if (!_inBattle) return;
+            rec.Seq = ++_exDeltaSeq;
+            if (rec.IsPlayer)
+            {
+                if (rec.Delta > 0)
+                {
+                    _totalExGained += rec.Delta;
+                    if (rec.Overflow > 0)
+                    {
+                        _totalExOverflow += rec.Overflow;
+                        _exOverflowCount++;
+                    }
+                }
+                else if (rec.Delta < 0)
+                {
+                    _totalExSpent += -rec.Delta;
+                }
+            }
+            EmitLocked(_currentBattleRef, Output.JsonlSerializer.SerializeExDelta(_currentBattleRef, rec));
+            if (rec.IsPlayer && rec.Overflow > 0)
+            {
+                _version++;
+            }
+        }
     }
 
     public void RecordActionCommit(ActionCommitRecord action)
@@ -503,6 +544,10 @@ public sealed class BattleSessionStore
             RumbleWinCount = rumbleWins,
             ChargeCount = _chargeCount,
             SisterSkillCount = _sisterSkillCount,
+            TotalExGained = _totalExGained,
+            TotalExSpent = _totalExSpent,
+            TotalExOverflow = _totalExOverflow,
+            ExOverflowCount = _exOverflowCount,
             Reconcile = rec,
             DegradedHooks = new List<string>(_degradedHooks),
         };

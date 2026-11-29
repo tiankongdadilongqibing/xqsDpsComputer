@@ -48,7 +48,10 @@ EX_GAUGE_UP_TYPES: Set[int] = {713, 718}
 HEAL_TYPES: Set[int] = {600, 601, 602, 605, 606, 607, 608}
 STUN_RECOVERY_TYPES: Set[int] = {603}
 STUN_GAUGE_DOWN_TYPES: Set[int] = {732}
-META_PASSTHROUGH_TYPES: Set[int] = {702, 703, 707, 376, 30006, 30008, 716}
+OVERWRITE_FORM_TYPES: Set[int] = {703, 707}
+STACK_LEVEL_TYPES: Set[int] = {746, 747, 751, 752}
+SUB_RACE_TYPE: int = 377
+META_PASSTHROUGH_TYPES: Set[int] = {376, 377, 702, 716, 749, 750, 900, 918, 2012, 3005, 3006, 30006, 30008}
 
 ALL_KNOWN_EFFECT_TYPES: Set[int] = (
     ATK_UP_TYPES
@@ -71,8 +74,10 @@ ALL_KNOWN_EFFECT_TYPES: Set[int] = (
     | HEAL_TYPES
     | STUN_RECOVERY_TYPES
     | STUN_GAUGE_DOWN_TYPES
+    | OVERWRITE_FORM_TYPES
+    | STACK_LEVEL_TYPES
     | META_PASSTHROUGH_TYPES
-    | {335, 402, 405, 30043}
+    | {335, 402, 405, 30043, 30052, 30054}
 )
 
 # Plain integer SkillTypes (NOT 0.01% scaled!)
@@ -173,6 +178,45 @@ def effect_value_scaled(effect_type: int, v1: int) -> float:
     if effect_type in PLAIN_INT_VALUE_TYPES:
         return float(v1)
     return float(v1) / 100.0
+
+
+def unit_matches_bitmask(mode: int, bitmask: int, attr: int, camp: int, sub_races: Optional[List[int]] = None) -> bool:
+    """Generic bitmask check matching C# BuffCatalogPolicy.UnitMatchesBitmask."""
+    if bitmask <= 0:
+        return True
+    if mode == 1:
+        return attr > 0 and ((1 << (attr - 1)) & bitmask) != 0
+    if camp > 0 and ((1 << (camp - 1)) & bitmask) != 0:
+        return True
+    for sr in sub_races or []:
+        if sr > 0 and ((1 << (sr - 1)) & bitmask) != 0:
+            return True
+    return False
+
+
+def compute_dynamic_effect_pct(
+    effect_type: int,
+    v1: int,
+    v2: int,
+    v3: int,
+    alive_allies: list,
+    caster_stack_level: int = 0,
+) -> float:
+    """Generic dynamic scaling for bitmask-count and stack-level buff/debuff opcodes (0.01% units -> %)."""
+    if effect_type == 447:  # DmgUpExplosionLv / generic stack-scaled vulnerability
+        raw = v1 + v2 * max(0, caster_stack_level)
+        if v3 > 0 and raw > v3:
+            raw = v3
+        return float(raw) / 100.0
+    if effect_type in (426, 30007, 30052, 30009):
+        mode = 2 if effect_type == 30009 else v2
+        bitmask = v2 if effect_type == 30009 else v3
+        cnt = sum(
+            1 for a in alive_allies
+            if unit_matches_bitmask(mode, bitmask, getattr(a, "attr", 0), getattr(a, "camp", 0), getattr(a, "sub_races", None))
+        )
+        return float(v1 * max(1, cnt)) / 100.0
+    return effect_value_scaled(effect_type, v1)
 
 
 def resolve_ally_targets(

@@ -19,6 +19,7 @@ from typing import Dict, List, Optional, Tuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from beam_search import BeamSearchResult, run_beam_search
+from ex_audit import audit_ex_allocation
 from engine import (
     ActionDecision,
     BattleState,
@@ -381,13 +382,14 @@ def analyze_battle_file(
     act_score = actual_replay.total_war_score()
     opt_score = opt.total_war_score()
 
-    # Optional diagnostics hook (WP-2 Task 2.1)
+    # Optional diagnostics hook (WP-2 Task 2.1) & generic EX allocation audit
     mistakes = []
     try:
         from diagnostics import analyze_mistakes
         mistakes = analyze_mistakes(init_state, actual_replay, opt)
     except ImportError:
         mistakes = []
+    ex_audit = audit_ex_allocation(events)
 
     return {
         "file": os.path.basename(jsonl_path),
@@ -397,6 +399,7 @@ def analyze_battle_file(
         "roster_warnings": roster.warnings,
         "reconcile": rec,
         "calibration": calibration,
+        "ex_audit": ex_audit,
         "logged_summary": {
             "result": summary.get("result", "UNKNOWN"),
             "total_player_damage": int(summary.get("total_player_damage", 0) or 0),
@@ -477,6 +480,31 @@ def render_markdown_report(report: dict) -> str:
                 f"| CT {m['ct']} | `{m['category']}` | {m['summary']} | {m['damage_loss']:+,} | {m['score_loss']:+,.1f} |"
             )
         lines.append("")
+
+    ex_audit = report.get("ex_audit") or {}
+    ovf = ex_audit.get("overflow") or {}
+    roi_rank = ex_audit.get("skill_roi_ranking") or []
+    low_roi = ex_audit.get("low_roi_findings") or []
+    if ovf or roi_rank:
+        lines.extend([
+            "## 2B. EX 溢出与每发 EX 边际收益审计",
+            "",
+            f"- **EX 溢出统计** (`{ovf.get('mode', 'unknown')}`): 累计溢出 **{ovf.get('total_ex_overflow', 0)} EX** ({ovf.get('overflow_count', 0)} 次, 约折合 **{ovf.get('missed_ex2_equiv', 0):.2f}** 发 EX2)",
+            "",
+        ])
+        if low_roi:
+            lines.extend(["### 低收益 EX 替换建议", "", "| CT | 类型 | 说明 | 预估净增伤害 |", "| ---: | :--- | :--- | ---: |"])
+            for f in low_roi[:12]:
+                lines.append(f"| CT {f['ct']} | `{f['category']}` | {f['reason']} | +{f['est_damage_gain']:,} |")
+            lines.append("")
+        if roi_rank:
+            lines.extend(["### 技能每点 EX 边际收益排行（直伤 + 剩余回合 Buff/易伤折现）", "", "| 技能 | 次数 | 耗EX | 均直伤 | 均边际总收益 | 每点EX收益 |", "| :--- | ---: | ---: | ---: | ---: | ---: |"])
+            for r in roi_rank[:15]:
+                pull_tag = " [拉条]" if r.get("has_pull") else ""
+                lines.append(
+                    f"| {r['skill']}{pull_tag} | {r['casts']} | {r['total_ex']} | {r['avg_direct_dmg']:,} | {r['avg_marginal_dmg']:,} | {r['marginal_dmg_per_ex']:,} |"
+                )
+            lines.append("")
 
     lines.extend(["## 3. 关键决策分歧点（实战 vs 最优建议）", ""])
     if not report["divergences"]:

@@ -153,7 +153,12 @@ def render_html_report(report: dict) -> str:
   </section>
 
   <section>
-    <h2>3. 关键分歧点对照表</h2>
+    <h2>3. EX 溢出与每发 EX 边际收益审计（低收益 EX 替换建议）</h2>
+    <div id="ex-audit-box"></div>
+  </section>
+
+  <section>
+    <h2>4. 关键分歧点对照表</h2>
     <div id="diffs-box"></div>
   </section>
 </div>
@@ -275,6 +280,26 @@ def render_html_report(report: dict) -> str:
       mistakes.map(m => `<tr><td>#${{m.step}} / CT ${{m.ct}}</td><td><span class="mtag">${{esc(m.category)}}</span></td><td>${{esc(m.summary)}}</td><td class="num neg">-${{fmt(m.damage_loss)}}</td><td class="num neg">-${{Number(m.score_loss||0).toFixed(1)}}</td></tr>`).join("") +
       `</tbody></table>`;
   }}
+
+  const exAudit = data.ex_audit || {{}};
+  const exOvf = exAudit.overflow || {{}};
+  const exLow = exAudit.low_roi_findings || [];
+  const exRank = exAudit.skill_roi_ranking || [];
+  const exBox = document.getElementById("ex-audit-box");
+  let exHtml = `<div style="margin-bottom:10px;font-size:13px;">` +
+    `EX 溢出统计 (<code>${{esc(exOvf.mode || 'none')}}</code>): 累计溢出 <strong class="${{(exOvf.total_ex_overflow||0)>0?'neg':'pos'}}">${{fmt(exOvf.total_ex_overflow||0)}} EX</strong> ` +
+    `(${{exOvf.overflow_count||0}} 次，约折合 ${{Number(exOvf.missed_ex2_equiv||0).toFixed(2)}} 发 EX2)</div>`;
+  if (exLow.length) {{
+    exHtml += `<div style="margin-bottom:10px;"><strong>低收益 EX 替换建议</strong><table><thead><tr><th>CT</th><th>类型</th><th>归因说明</th><th class="num">预估净增伤害</th></tr></thead><tbody>` +
+      exLow.slice(0, 12).map(f => `<tr><td>CT ${{f.ct}}</td><td><span class="mtag">${{esc(f.category)}}</span></td><td>${{esc(f.reason)}}</td><td class="num pos">+${{fmt(f.est_damage_gain)}}</td></tr>`).join("") +
+      `</tbody></table></div>`;
+  }}
+  if (exRank.length) {{
+    exHtml += `<div><strong>每点 EX 边际收益排行（直伤 + 剩余回合 Buff/易伤折现）</strong><table><thead><tr><th>技能</th><th class="num">次数</th><th class="num">耗EX</th><th class="num">均直伤</th><th class="num">均边际总收益</th><th class="num">每点EX收益</th></tr></thead><tbody>` +
+      exRank.slice(0, 15).map(r => `<tr><td>${{esc(r.skill)}}${{r.has_pull ? ' <span class="pill">拉条</span>' : ''}}</td><td class="num">${{r.casts}}</td><td class="num">${{r.total_ex}}</td><td class="num">${{fmt(r.avg_direct_dmg)}}</td><td class="num">${{fmt(r.avg_marginal_dmg)}}</td><td class="num">${{fmt(r.marginal_dmg_per_ex)}}</td></tr>`).join("") +
+      `</tbody></table></div>`;
+  }}
+  exBox.innerHTML = exHtml;
 
   const dBox = document.getElementById("diffs-box");
   if (!diffs.length) {{

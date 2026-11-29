@@ -54,6 +54,10 @@ public sealed class UnitSnapshot
     public bool IsBoss;
     public int SkillCoolTime1;
     public int SkillCoolTime2;
+    public bool IsAwakening;
+    public int SpecGaugeNow;
+    public int SpecGaugeMax;
+    public int ExplosionLv;
     public List<BuffSnapshot> Buffs = new List<BuffSnapshot>();
 }
 
@@ -100,6 +104,33 @@ public sealed class TickSnapshot
     public List<SisterSnapshot> Sisters = new List<SisterSnapshot>();
 }
 
+public sealed class AvailableExOption
+{
+    public int SlotIndex;
+    public int UnitId;
+    public string UnitName = "";
+    public int ExIndex; // 1=EX1, 2=EX2
+    public int SkillId;
+    public string SkillName = "";
+    public int ActualCost;
+    public int CoolTime;
+    public bool IsSpecific;
+}
+
+public sealed class ExDeltaRecord
+{
+    public int Seq;
+    public int Ct;
+    public int Wave;
+    public bool IsPlayer;
+    public int Before;
+    public int Delta;
+    public int After;
+    public int MaxGauge;
+    public int Overflow;
+    public bool IsDrain;
+}
+
 public sealed class ActionCommitRecord
 {
     public int Seq;
@@ -110,11 +141,15 @@ public sealed class ActionCommitRecord
     public int LeaderSlot;
     public int TargetSlot;
     public int ExSkillIndex; // 0=normal, 1=EX1, 2=EX2
+    public int SkillId;
+    public int ActualExCost;
+    public bool IsSpecificForm;
     public int ActorUnitId;
     public string ActorName = "";
     public List<int> ActorSlots = new List<int>();
     public List<int> SampledBaseCt = new List<int>();
     public List<int> ReturnCt = new List<int>();
+    public List<AvailableExOption> AvailableExOptions = new List<AvailableExOption>();
     public int PlayerExBefore;
     public int RushBefore;
 }
@@ -200,6 +235,8 @@ public sealed class UnitInitialInfo
 public sealed class SkillInitialInfo
 {
     public int SkillId;
+    public int SpecialSkillId;
+    public int SkillDataType;
     public string Name = "";
     public int CostEx;
     public int CoolTime;
@@ -295,6 +332,10 @@ public sealed class BattleSummaryInfo
     public int RumbleWinCount;
     public int ChargeCount;
     public int SisterSkillCount;
+    public int TotalExGained;
+    public int TotalExSpent;
+    public int TotalExOverflow;
+    public int ExOverflowCount;
     public ReconcileSummary Reconcile = new ReconcileSummary();
     public List<string> DegradedHooks = new List<string>();
 }

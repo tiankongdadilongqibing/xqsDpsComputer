@@ -130,6 +130,12 @@
       "params": ["System.Int32", "System.Int32", "System.Collections.Generic.List`1<TSKBattleNote>", "System.Collections.Generic.List`1<TSKBattleNote>", "System.Int32", "TSKBattleAttack", "System.Boolean"]
     },
     {
+      "label": "TSKBattleTeam.AddExGague",
+      "type": "TSKBattleTeam",
+      "method": "AddExGague",
+      "params": ["System.Int32", "System.Boolean"]
+    },
+    {
       "label": "TKS.Network.HttpClient.FormatData",
       "type": "TKS.Network.HttpClient",
       "method": "FormatData",

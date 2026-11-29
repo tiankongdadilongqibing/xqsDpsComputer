@@ -59,12 +59,15 @@ from skill_interpreter import (
     KNOCKBACK_TYPES,
     MULTI_HIT_ATTACK_TYPES,
     NAMED_DEBUFF_DEFAULTS,
+    OVERWRITE_FORM_TYPES,
     PULL_FORWARD_TYPES,
+    STACK_LEVEL_TYPES,
     STUN_GAUGE_DOWN_TYPES,
     STUN_RECOVERY_TYPES,
     WARP_TYPES,
     WEIGHT_UP_TYPES,
     audit_skill_effects,
+    compute_dynamic_effect_pct,
     effect_value_scaled,
     load_skill_overrides,
     resolve_ally_targets,
@@ -127,11 +130,27 @@ class SimUnit:
     fastest_ct_lock: bool = False
     passive_adv_dmg_pct: float = 0.0
     passive_stun_dmg_pct: float = 0.0
+    is_awakening: bool = False
+    stack_level: int = 0
+    stack_max: int = 10
+    sub_races: List[int] = field(default_factory=list)
     skills: List[SimSkill] = field(default_factory=list)
+    specific_skills: List[SimSkill] = field(default_factory=list)
     buffs: List[SimBuff] = field(default_factory=list)
 
+    def active_ex_skills(self) -> List[SimSkill]:
+        """Return currently active EX1/EX2 list (automatically switching to specific_skills when awakening)."""
+        if self.is_awakening and self.specific_skills:
+            if len(self.specific_skills) >= 2:
+                return self.specific_skills[:2]
+            # Single specific skill usually replaces EX2 while keeping base EX1
+            if len(self.skills) >= 1:
+                return [self.skills[0], self.specific_skills[0]]
+            return self.specific_skills
+        return self.skills[:2]
+
     def clone(self) -> "SimUnit":
-        # Skills are immutable during simulation; share reference for 20-40x speedup over deepcopy.
+        # Skills & sub_races are immutable during simulation; share reference for 20-40x speedup over deepcopy.
         return SimUnit(
             slot=self.slot,
             is_player=self.is_player,
@@ -158,7 +177,12 @@ class SimUnit:
             fastest_ct_lock=self.fastest_ct_lock,
             passive_adv_dmg_pct=self.passive_adv_dmg_pct,
             passive_stun_dmg_pct=self.passive_stun_dmg_pct,
+            is_awakening=self.is_awakening,
+            stack_level=self.stack_level,
+            stack_max=self.stack_max,
+            sub_races=self.sub_races,
             skills=self.skills,
+            specific_skills=self.specific_skills,
             buffs=[SimBuff(b.skill_type, b.value, b.rem_ct) for b in self.buffs],
         )
 
@@ -228,6 +252,28 @@ class SimUnit:
                 expired.append(b)
         self.buffs = kept
         return expired
+
+
+@dataclass
+class SimSister:
+    slot: int
+    unit_id: int
+    name: str
+    gauge_now: int = 0
+    gauge_max: int = 200
+    uses: int = 0
+    skills: List[SimSkill] = field(default_factory=list)
+
+    def clone(self) -> "SimSister":
+        return SimSister(
+            slot=self.slot,
+            unit_id=self.unit_id,
+            name=self.name,
+            gauge_now=self.gauge_now,
+            gauge_max=self.gauge_max,
+            uses=self.uses,
+            skills=self.skills,
+        )
 
 
 @dataclass
@@ -302,6 +348,7 @@ class BattleState:
     player_max_stun_gauge: int = 8
     allies: List[SimUnit] = field(default_factory=list)
     enemies: List[SimUnit] = field(default_factory=list)
+    sisters: List[SimSister] = field(default_factory=list)
     pending_waves: List[WaveSpec] = field(default_factory=list)
     total_player_damage: int = 0
     max_turn_damage: int = 0
@@ -339,6 +386,7 @@ class BattleState:
             player_max_stun_gauge=self.player_max_stun_gauge,
             allies=[u.clone() for u in self.allies],
             enemies=[u.clone() for u in self.enemies],
+            sisters=[s.clone() for s in self.sisters],
             pending_waves=self.pending_waves,  # immutable wave templates; sliced on transition
             total_player_damage=self.total_player_damage,
             max_turn_damage=self.max_turn_damage,
@@ -672,13 +720,23 @@ def _execute_ex_skill(
     alive_allies = state.alive_allies()
     alive_enemies = state.alive_enemies()
 
-    # Pass 1: Pre-damage buffs / debuffs / EX / pull
+    # Pass 1: Pre-damage buffs / debuffs / EX / pull / generic stack & form opcodes
     for ef in skill.effects:
         et = ef.effect_type
-        val_scaled = effect_value_scaled(et, ef.v1)
+        val_scaled = compute_dynamic_effect_pct(et, ef.v1, ef.v2, ef.v3, alive_allies, actor.stack_level)
         dur = ef.time if ef.time > 0 else 20
 
-        if (
+        if et in OVERWRITE_FORM_TYPES:
+            # Generic OverWrite / Specific EX form toggle (e.g. 703/707)
+            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
+            for ally in targets:
+                if ally.specific_skills:
+                    ally.is_awakening = True
+        elif et in STACK_LEVEL_TYPES:
+            # Generic stack counter (ExplosionLv 746/747, RevelationLv 751/752, etc.)
+            delta_lv = ef.v1 if ef.v1 != 0 else 1
+            actor.stack_level = max(0, min(actor.stack_max, actor.stack_level + delta_lv))
+        elif (
             et in ATK_UP_TYPES
             or et in CRIT_RATE_TYPES
             or et in CRIT_DMG_TYPES
@@ -954,20 +1012,42 @@ def apply_player_decision(
         divisor = EX_DIVISORS.get("charged_attack", 3.0) if actor.is_charge else EX_DIVISORS.get("normal", 3.75)
         step_ex_overflow += _add_player_ex(state, compute_ex_gain(actor.ex_rate, actor.ex_rate_buff_sum(), divisor))
 
-        # 2. Optional EX1 / EX2 (auto-downgrades EX2 -> EX1 if insufficient EX)
+        # 2. Optional EX1 / EX2 (uses active_ex_skills() for generic Specific/OverWrite support)
         ex_choice = decision.ex_choices.get(actor.slot, 0)
-        if ex_choice > 0 and actor.skills:
+        act_skills = actor.active_ex_skills()
+        if ex_choice > 0 and act_skills:
             chosen_skill = None
-            if ex_choice == 2 and len(actor.skills) >= 2 and state.player_ex >= actor.skills[1].cost_ex:
-                chosen_skill = actor.skills[1]
-            elif len(actor.skills) >= 1 and state.player_ex >= actor.skills[0].cost_ex:
-                chosen_skill = actor.skills[0]
+            if ex_choice == 2 and len(act_skills) >= 2 and state.player_ex >= act_skills[1].cost_ex:
+                chosen_skill = act_skills[1]
+            elif len(act_skills) >= 1 and state.player_ex >= act_skills[0].cost_ex:
+                chosen_skill = act_skills[0]
             if chosen_skill is not None:
                 ex_dmg, ovf = _execute_ex_skill(state, actor, chosen_skill, target, ordered, segs)
                 turn_dmg += ex_dmg
                 step_ex_overflow += ovf
+                # After firing a Specific/OverWrite skill, exit awakening form if no persistent trigger
+                if actor.is_awakening and chosen_skill in actor.specific_skills:
+                    actor.is_awakening = False
 
         actor.is_charge = False
+
+    # 2b. Generic Sister gauge accumulation & active skill trigger (team-agnostic)
+    if state.sisters and ordered:
+        gauge_gain = 35 * len(ordered)
+        for sis in state.sisters:
+            sis.gauge_now += gauge_gain
+            if sis.gauge_max > 0 and sis.gauge_now >= sis.gauge_max and sis.skills:
+                sis.gauge_now -= sis.gauge_max
+                sis.uses += 1
+                sis_sk = SimSkill(
+                    skill_id=sis.skills[0].skill_id,
+                    name=sis.skills[0].name,
+                    cost_ex=0,
+                    effects=sis.skills[0].effects,
+                )
+                s_dmg, s_ovf = _execute_ex_skill(state, leader, sis_sk, target, ordered, segs)
+                turn_dmg += s_dmg
+                step_ex_overflow += s_ovf
 
     # 3. Unison Attack if 2+ allies acted together
     if is_unison:
@@ -1075,65 +1155,70 @@ def step_until_player_decision(
             return
 
 
+def _to_sim_skill(sk, overrides: Dict[int, dict]) -> SimSkill:
+    ov = overrides.get(sk.skill_id)
+    if ov:
+        effs: List[SimEffect] = []
+        for pe in ov.get("pre_effects", []):
+            effs.append(
+                SimEffect(
+                    effect_type=int(pe.get("skill_type", 300)),
+                    v1=int(round(float(pe.get("value", 0)) * 100)),
+                    time=int(pe.get("duration_ct", 20)),
+                    target=1 if pe.get("target_scope") == "self" else 3,
+                )
+            )
+        if ov.get("skill_rate_pct", 0) > 0:
+            hits = int(ov.get("hits", 1))
+            effs.append(
+                SimEffect(
+                    effect_type=101 if hits > 1 else 100,
+                    v1=int(round(float(ov["skill_rate_pct"]) * 100)),
+                    v2=hits,
+                    target=4 if ov.get("target_scope") == "aoe_all" else 2,
+                )
+            )
+        for po in ov.get("post_effects", []):
+            if po.get("kind") == "knockback":
+                effs.append(SimEffect(effect_type=200, v1=int(po.get("value", 5)), target=2))
+        return SimSkill(
+            skill_id=sk.skill_id,
+            name=ov.get("name", sk.name),
+            cost_ex=int(ov.get("ex_cost", sk.cost_ex)),
+            cool_time=sk.cool_time,
+            effects=effs,
+        )
+    return SimSkill(
+        skill_id=sk.skill_id,
+        name=sk.name,
+        cost_ex=sk.cost_ex,
+        cool_time=sk.cool_time,
+        effects=[
+            SimEffect(
+                effect_type=ef.effect_type,
+                v1=ef.v1,
+                v2=ef.v2,
+                v3=ef.v3,
+                time=ef.time,
+                target=ef.target,
+                target_val=ef.target_val,
+                target_val2=ef.target_val2,
+            )
+            for ef in sk.effects
+        ],
+    )
+
+
 def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
-    sim_skills: List[SimSkill] = []
-    for sk in lu.active_skills[:2]:
-        ov = overrides.get(sk.skill_id)
-        if ov:
-            effs: List[SimEffect] = []
-            for pe in ov.get("pre_effects", []):
-                effs.append(
-                    SimEffect(
-                        effect_type=int(pe.get("skill_type", 300)),
-                        v1=int(round(float(pe.get("value", 0)) * 100)),
-                        time=int(pe.get("duration_ct", 20)),
-                        target=1 if pe.get("target_scope") == "self" else 3,
-                    )
-                )
-            if ov.get("skill_rate_pct", 0) > 0:
-                hits = int(ov.get("hits", 1))
-                effs.append(
-                    SimEffect(
-                        effect_type=101 if hits > 1 else 100,
-                        v1=int(round(float(ov["skill_rate_pct"]) * 100)),
-                        v2=hits,
-                        target=4 if ov.get("target_scope") == "aoe_all" else 2,
-                    )
-                )
-            for po in ov.get("post_effects", []):
-                if po.get("kind") == "knockback":
-                    effs.append(SimEffect(effect_type=200, v1=int(po.get("value", 5)), target=2))
-            sim_skills.append(
-                SimSkill(
-                    skill_id=sk.skill_id,
-                    name=ov.get("name", sk.name),
-                    cost_ex=int(ov.get("ex_cost", sk.cost_ex)),
-                    cool_time=sk.cool_time,
-                    effects=effs,
-                )
-            )
+    # Generically split base EX1/EX2 and any Specific/OverWrite EX skills (works for ANY unit!)
+    base_skills: List[SimSkill] = []
+    spec_skills: List[SimSkill] = []
+    for idx, sk in enumerate(lu.active_skills):
+        ss = _to_sim_skill(sk, overrides)
+        if idx < 2 and getattr(sk, "special_skill_id", 0) == 0:
+            base_skills.append(ss)
         else:
-            sim_skills.append(
-                SimSkill(
-                    skill_id=sk.skill_id,
-                    name=sk.name,
-                    cost_ex=sk.cost_ex,
-                    cool_time=sk.cool_time,
-                    effects=[
-                        SimEffect(
-                            effect_type=ef.effect_type,
-                            v1=ef.v1,
-                            v2=ef.v2,
-                            v3=ef.v3,
-                            time=ef.time,
-                            target=ef.target,
-                            target_val=ef.target_val,
-                            target_val2=ef.target_val2,
-                        )
-                        for ef in sk.effects
-                    ],
-                )
-            )
+            spec_skills.append(ss)
 
     return SimUnit(
         slot=lu.slot,
@@ -1155,13 +1240,26 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
         fastest_ct_lock=lu.fastest_ct_lock,
         passive_adv_dmg_pct=lu.passive_adv_dmg_pct,
         passive_stun_dmg_pct=lu.passive_stun_dmg_pct,
-        skills=sim_skills,
+        sub_races=list(getattr(lu, "sub_races", [])),
+        skills=base_skills,
+        specific_skills=spec_skills,
     )
 
 
 def build_state_from_roster(roster: LoadedRoster, overrides: Optional[Dict[int, dict]] = None) -> BattleState:
     ovs = overrides if overrides is not None else load_skill_overrides()
     allies = [_to_sim_unit(u, ovs) for u in roster.allies]
+    sisters = [
+        SimSister(
+            slot=s.slot,
+            unit_id=s.unit_id,
+            name=s.name,
+            gauge_now=s.init_gauge,
+            gauge_max=200 if s.slot == 0 else 250,
+            skills=[_to_sim_skill(sk, ovs) for sk in s.active_skills],
+        )
+        for s in roster.sisters
+    ]
 
     wave_specs: List[WaveSpec] = []
     for lw in roster.waves:
@@ -1193,6 +1291,7 @@ def build_state_from_roster(roster: LoadedRoster, overrides: Optional[Dict[int, 
         enemy_max_stun_gauge=w0.enemy_stun_gauge,
         allies=allies,
         enemies=[e.clone() for e in w0.enemies],
+        sisters=sisters,
         pending_waves=wave_specs[1:],
     )
 

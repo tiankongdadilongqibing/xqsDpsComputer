@@ -160,6 +160,8 @@ internal static class GameStateReader
                     var sk = new SkillInitialInfo
                     {
                         SkillId = sd.skill_id != 0 ? sd.skill_id : sd.m_skill_id,
+                        SpecialSkillId = sd.special_skill_id,
+                        SkillDataType = sd.skill_data_type,
                         Name = sd.skill_name ?? "",
                         CostEx = sd.cost_ex_gauge,
                         CoolTime = sd.cool_time,
@@ -370,7 +372,9 @@ internal static class GameStateReader
                 IsBoss = note.isBoss,
                 SkillCoolTime1 = note.SkillCoolTime1,
                 SkillCoolTime2 = note.SkillCoolTime2,
+                ExplosionLv = SafeReadExplosionLv(note),
             };
+            ReadGenericSpecificGauge(note, u);
 
             u.Buffs = ReadBuffs(note);
             return u;
@@ -380,6 +384,25 @@ internal static class GameStateReader
             Output.RuntimeLog.Warn("ReadUnit", ex.Message);
             return null;
         }
+    }
+
+    private static int SafeReadExplosionLv(TSKBattleNote note)
+    {
+        try { return note.explosionLv; }
+        catch { return 0; }
+    }
+
+    private static void ReadGenericSpecificGauge(TSKBattleNote note, UnitSnapshot u)
+    {
+        try
+        {
+            var sd = note.SpecificSkillData;
+            if (sd == null) return;
+            u.IsAwakening = sd.isAwakening || sd.isNowAwakening;
+            u.SpecGaugeNow = sd.NowGauge;
+            u.SpecGaugeMax = sd.MaxGauge;
+        }
+        catch { }
     }
 
     public static List<BuffSnapshot> ReadBuffs(TSKBattleNote note)

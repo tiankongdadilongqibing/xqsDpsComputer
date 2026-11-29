@@ -38,6 +38,8 @@ class LoadedSkill:
     cost_ex: int
     cool_time: int = 0
     lv: int = 1
+    special_skill_id: int = 0
+    skill_data_type: int = 0
     effects: List[LoadedEffect] = field(default_factory=list)
 
 
@@ -68,6 +70,7 @@ class LoadedUnit:
     fastest_ct_lock: bool = False
     passive_adv_dmg_pct: float = 0.0
     passive_stun_dmg_pct: float = 0.0
+    sub_races: List[int] = field(default_factory=list)
     active_skills: List[LoadedSkill] = field(default_factory=list)
     passive_skills: List[LoadedSkill] = field(default_factory=list)
 
@@ -149,6 +152,8 @@ def _parse_skills(raw_skills: list) -> Tuple[List[LoadedSkill], List[LoadedSkill
             cost_ex=cost_ex,
             cool_time=int(sk.get("cd", sk.get("cool_time", 0)) or 0),
             lv=int(sk.get("lv", 1) or 1),
+            special_skill_id=int(sk.get("spec_id", sk.get("special_skill_id", 0)) or 0),
+            skill_data_type=int(sk.get("sk_type", sk.get("skill_data_type", 0)) or 0),
             effects=effs,
         )
         if cost_ex < 0:
@@ -402,6 +407,11 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
             if int(tu.get("base_ex_rate", 0) or 0) > 0:
                 tgt.ex_rate = int(tu["base_ex_rate"])
             tgt.is_boss = bool(tu.get("boss", tgt.is_boss))
+            for tb in tu.get("buffs", []) or []:
+                if int(tb.get("type", 0) or 0) == 377 and int(tb.get("val", 0) or 0) > 0:
+                    sr = int(tb["val"])
+                    if sr not in tgt.sub_races:
+                        tgt.sub_races.append(sr)
 
         for tsis in first_tick.get("sisters", []):
             sslot = int(tsis.get("slot", -1))

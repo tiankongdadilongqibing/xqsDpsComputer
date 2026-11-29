@@ -108,8 +108,9 @@ public static class HudFormatPolicy
         int remCt = snap.MaxCt > 0 ? Math.Max(0, snap.MaxCt - snap.Ct) : 0;
         double rushMult = DamageFormulaPolicy.ComputeRushMultiplier(snap.PlayerTeam.RushCount, snap.OverRushCap);
         string topLine = $"CT:{snap.Ct}/{snap.MaxCt}(余{remCt}) W{snap.Wave} | " +
-                         $"EX:{snap.PlayerTeam.ExGauge}/{snap.PlayerTeam.MaxExGauge} | " +
-                         $"RUSH:{snap.PlayerTeam.RushCount}({rushMult.ToString("0.00", CultureInfo.InvariantCulture)}x" +
+                         $"EX:{snap.PlayerTeam.ExGauge}/{snap.PlayerTeam.MaxExGauge}" +
+                         (summary != null && summary.TotalExOverflow > 0 ? $"(溢{summary.TotalExOverflow})" : "") +
+                         $" | RUSH:{snap.PlayerTeam.RushCount}({rushMult.ToString("0.00", CultureInfo.InvariantCulture)}x" +
                          (snap.OverRushCap > 101 ? "/OR300" : "") + ")";
         rows.Add(new HudRow(topLine, HudRowTone.Highlight));
 
@@ -531,6 +532,12 @@ public static class HudFormatPolicy
     {
         rows.Add(new HudRow($"---- 战况汇总 ({s.BattleRef} | {s.Result}) ----", HudRowTone.Header));
         rows.Add(new HudRow($"CT:{s.EndCt}/{s.MaxCt}(余{s.RemainingCt}) MaxRush:{s.MaxRush} 行动:{s.ActionCount} 连携:{s.UnisonCount} 蓄力:{s.ChargeCount} 修女:{s.SisterSkillCount}", HudRowTone.Neutral));
+        if (s.TotalExGained > 0 || s.TotalExOverflow > 0)
+        {
+            rows.Add(new HudRow(
+                $"EX统计: 累计获得+{s.TotalExGained} | 消耗-{s.TotalExSpent} | 溢出浪费:{s.TotalExOverflow} ({s.ExOverflowCount}次)",
+                s.TotalExOverflow > 0 ? HudRowTone.Warn : HudRowTone.Neutral));
+        }
         rows.Add(new HudRow($"总输出:{FormatNum(s.TotalPlayerDamage)} 单次最高:{FormatNum(s.MaxSingleHitDamage)} 最大回合伤:{FormatNum(s.MaxTurnDamage)} Overkill:{FormatNum(s.OverkillDamage)}", HudRowTone.Highlight));
         rows.Add(new HudRow($"总力战估算分: 最大伤害分={s.TotalWarMaxDamageScore:0} | Overkill分={s.TotalWarOverkillScore:0}", HudRowTone.Neutral));
         var r = s.Reconcile;

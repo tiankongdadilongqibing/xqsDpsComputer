@@ -16,6 +16,9 @@ namespace TskAnalyzer.Hooks;
 /// </summary>
 internal static class CommandAndTimelineHooks
 {
+    private static readonly Stack<(int Before, int MaxGauge, bool IsPlayer)> ExBeforeStack =
+        new Stack<(int Before, int MaxGauge, bool IsPlayer)>();
+
     public static void Install(Harmony harmony)
     {
         HookBootstrap.TryPatch(
@@ -71,6 +74,69 @@ internal static class CommandAndTimelineHooks
             },
             typeof(CommandAndTimelineHooks),
             postfixName: nameof(OnSisterActiveSkillPostfix));
+
+        HookBootstrap.TryPatch(
+            harmony, "TSKBattleTeam.AddExGague",
+            typeof(TSKBattleTeam), "AddExGague",
+            new[] { typeof(int), typeof(bool) },
+            typeof(CommandAndTimelineHooks),
+            prefixName: nameof(OnBeforeAddExGaugePrefix),
+            postfixName: nameof(OnAfterAddExGaugePostfix));
+    }
+
+    private static void OnBeforeAddExGaugePrefix(TSKBattleTeam __instance)
+    {
+        try
+        {
+            if (GameRef.IsNull(__instance))
+            {
+                ExBeforeStack.Push((0, Policy.DamageFormulaPolicy.ExGaugeCap, false));
+                return;
+            }
+            int before = __instance.SkillGauge;
+            int max = __instance.MaxSkillGauge > 0 ? __instance.MaxSkillGauge : Policy.DamageFormulaPolicy.ExGaugeCap;
+            bool isPlayer = __instance.Type == TSKBattleTeam.TeamType.Player;
+            ExBeforeStack.Push((before, max, isPlayer));
+        }
+        catch
+        {
+            ExBeforeStack.Push((0, Policy.DamageFormulaPolicy.ExGaugeCap, false));
+        }
+    }
+
+    private static void OnAfterAddExGaugePostfix(TSKBattleTeam __instance, int __0, bool __1)
+    {
+        try
+        {
+            var pre = ExBeforeStack.Count > 0
+                ? ExBeforeStack.Pop()
+                : (Before: 0, MaxGauge: Policy.DamageFormulaPolicy.ExGaugeCap, IsPlayer: false);
+            if (GameRef.IsNull(__instance) || __0 == 0) return;
+
+            Plugin.SessionStore.RecordHookHit("exDelta");
+            var main = GameStateReader.CurrentBattleMain;
+            int ct = GameRef.IsAlive(main) ? main.turnCount : 0;
+            int wave = GameRef.IsAlive(main) ? (main.nowWave + 1) : 1;
+            int after = __instance.SkillGauge;
+            int overflow = __0 > 0 ? Math.Max(0, pre.Before + __0 - pre.MaxGauge) : 0;
+
+            Plugin.SessionStore.RecordExDelta(new ExDeltaRecord
+            {
+                Ct = ct,
+                Wave = wave,
+                IsPlayer = pre.IsPlayer,
+                Before = pre.Before,
+                Delta = __0,
+                After = after,
+                MaxGauge = pre.MaxGauge,
+                Overflow = overflow,
+                IsDrain = __1,
+            });
+        }
+        catch (Exception ex)
+        {
+            Output.RuntimeLog.Warn("OnAddExGauge", ex.Message);
+        }
     }
 
     private static void OnSelectCommandPostfix(TSKBattleMain __instance, TSKBattleCommandSelect.CommandKind __0, int __1, int __2)
@@ -125,6 +191,7 @@ internal static class CommandAndTimelineHooks
                 ActorUnitId = actorUnitId,
                 ActorName = actorName,
                 ActorSlots = actors,
+                AvailableExOptions = ReadAvailableExOptions(__instance.arrivePlayerNoteList),
                 PlayerExBefore = exBefore,
                 RushBefore = rushBefore,
             };
@@ -135,6 +202,57 @@ internal static class CommandAndTimelineHooks
         {
             Output.RuntimeLog.Warn("OnSelectCommand", ex.Message);
         }
+    }
+
+    private static List<AvailableExOption> ReadAvailableExOptions(Il2CppSystem.Collections.Generic.List<TSKBattleNote> arrivedNotes)
+    {
+        var list = new List<AvailableExOption>();
+        if (arrivedNotes == null) return list;
+        try
+        {
+            for (int i = 0; i < arrivedNotes.Count; i++)
+            {
+                var n = arrivedNotes[i];
+                if (GameRef.IsNull(n) || n.UnitData == null) continue;
+                int slot = GameStateReader.FindSlotIndex(n);
+                int uid = n.UnitData.Id;
+                string uname = !string.IsNullOrEmpty(n.UnitData.CharacterName) ? n.UnitData.CharacterName : (n.UnitData.UnitName ?? "");
+                bool isAwake = false;
+                try { isAwake = n.SpecificSkillData != null && n.SpecificSkillData.isAwakening; } catch { }
+
+                try
+                {
+                    var activeSkills = n.GetSkill(false);
+                    if (activeSkills != null)
+                    {
+                        int lim = Math.Min(2, activeSkills.Count);
+                        for (int k = 0; k < lim; k++)
+                        {
+                            var sk = activeSkills[k];
+                            if (sk == null) continue;
+                            int cost = sk.cost_ex_gauge;
+                            try { int liveCost = n.GetSkillCost(k); if (liveCost >= 0) cost = liveCost; } catch { }
+                            int cd = k == 0 ? n.SkillCoolTime1 : n.SkillCoolTime2;
+                            list.Add(new AvailableExOption
+                            {
+                                SlotIndex = slot,
+                                UnitId = uid,
+                                UnitName = uname,
+                                ExIndex = k + 1,
+                                SkillId = sk.skill_id != 0 ? sk.skill_id : sk.m_skill_id,
+                                SkillName = sk.skill_name ?? "",
+                                ActualCost = cost,
+                                CoolTime = cd,
+                                IsSpecific = isAwake || sk.special_skill_id != 0,
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return list;
     }
 
     private static void OnUseExSkillPostfix(TSKBattleAttack __instance, int __0)
@@ -178,6 +296,21 @@ internal static class CommandAndTimelineHooks
                 : "";
 
             int exIdx = __1 == 1 ? 2 : 1; // skillIndex: 0=EX1, 1=EX2
+            int skillId = __0.skill_id != 0 ? __0.skill_id : __0.m_skill_id;
+            int actualCost = __0.cost_ex_gauge;
+            try
+            {
+                int liveCost = actor.GetSkillCost(__1);
+                if (liveCost >= 0) actualCost = liveCost;
+            }
+            catch { }
+            bool isSpecific = false;
+            try
+            {
+                isSpecific = __0.special_skill_id != 0 || (actor.SpecificSkillData != null && actor.SpecificSkillData.isAwakening);
+            }
+            catch { }
+
             var cmd = new ActionCommitRecord
             {
                 Ct = ct,
@@ -186,6 +319,9 @@ internal static class CommandAndTimelineHooks
                 LeaderSlot = slot,
                 TargetSlot = __3,
                 ExSkillIndex = exIdx,
+                SkillId = skillId,
+                ActualExCost = actualCost,
+                IsSpecificForm = isSpecific,
                 ActorUnitId = unitId,
                 ActorName = string.IsNullOrEmpty(__0.skill_name) ? name : $"{name}:{__0.skill_name}",
                 ActorSlots = slot >= 0 ? new List<int> { slot } : new List<int>(),

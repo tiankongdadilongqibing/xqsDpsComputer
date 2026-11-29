@@ -108,9 +108,27 @@ public static class JsonlSerializer
         return sb.ToString();
     }
 
+    public static string SerializeExDelta(string battleRef, ExDeltaRecord e)
+    {
+        var sb = new StringBuilder(192);
+        sb.Append("{\"type\":\"ex_delta\",\"battle_ref\":").Append(JsonText.Q(battleRef));
+        sb.Append(",\"seq\":").Append(e.Seq);
+        sb.Append(",\"ct\":").Append(e.Ct);
+        sb.Append(",\"wave\":").Append(e.Wave);
+        sb.Append(",\"is_player\":").Append(JsonText.Bool(e.IsPlayer));
+        sb.Append(",\"before\":").Append(e.Before);
+        sb.Append(",\"delta\":").Append(e.Delta);
+        sb.Append(",\"after\":").Append(e.After);
+        sb.Append(",\"max_ex\":").Append(e.MaxGauge);
+        sb.Append(",\"overflow\":").Append(e.Overflow);
+        if (e.IsDrain) sb.Append(",\"drain\":true");
+        sb.Append('}');
+        return sb.ToString();
+    }
+
     public static string SerializeActionCommit(string battleRef, ActionCommitRecord a)
     {
-        var sb = new StringBuilder(384);
+        var sb = new StringBuilder(512);
         sb.Append("{\"type\":\"action_commit\",\"battle_ref\":").Append(JsonText.Q(battleRef));
         sb.Append(",\"seq\":").Append(a.Seq);
         sb.Append(",\"ct\":").Append(a.Ct);
@@ -120,11 +138,33 @@ public static class JsonlSerializer
         sb.Append(",\"leader_slot\":").Append(a.LeaderSlot);
         sb.Append(",\"target_slot\":").Append(a.TargetSlot);
         sb.Append(",\"ex_index\":").Append(a.ExSkillIndex);
+        if (a.SkillId != 0) sb.Append(",\"skill_id\":").Append(a.SkillId);
+        if (a.ActualExCost > 0) sb.Append(",\"actual_ex_cost\":").Append(a.ActualExCost);
+        if (a.IsSpecificForm) sb.Append(",\"is_specific\":true");
         sb.Append(",\"actor_unit_id\":").Append(a.ActorUnitId);
         sb.Append(",\"actor_name\":").Append(JsonText.Q(a.ActorName));
         sb.Append(",\"actors\":"); AppendIntList(sb, a.ActorSlots);
         sb.Append(",\"sampled_base_ct\":"); AppendIntList(sb, a.SampledBaseCt);
         sb.Append(",\"return_ct\":"); AppendIntList(sb, a.ReturnCt);
+        if (a.AvailableExOptions != null && a.AvailableExOptions.Count > 0)
+        {
+            sb.Append(",\"avail_ex\":[");
+            for (int i = 0; i < a.AvailableExOptions.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var o = a.AvailableExOptions[i];
+                sb.Append("{\"slot\":").Append(o.SlotIndex)
+                  .Append(",\"uid\":").Append(o.UnitId)
+                  .Append(",\"ex\":").Append(o.ExIndex)
+                  .Append(",\"sid\":").Append(o.SkillId)
+                  .Append(",\"name\":").Append(JsonText.Q(o.SkillName))
+                  .Append(",\"cost\":").Append(o.ActualCost)
+                  .Append(",\"cd\":").Append(o.CoolTime);
+                if (o.IsSpecific) sb.Append(",\"spec\":true");
+                sb.Append('}');
+            }
+            sb.Append(']');
+        }
         sb.Append(",\"player_ex_before\":").Append(a.PlayerExBefore);
         sb.Append(",\"rush_before\":").Append(a.RushBefore);
         sb.Append('}');
@@ -195,6 +235,13 @@ public static class JsonlSerializer
         sb.Append(",\"rumble_wins\":").Append(s.RumbleWinCount);
         sb.Append(",\"charges\":").Append(s.ChargeCount);
         sb.Append(",\"sister_skills\":").Append(s.SisterSkillCount);
+        if (s.TotalExGained > 0 || s.TotalExSpent > 0 || s.TotalExOverflow > 0)
+        {
+            sb.Append(",\"ex_gained\":").Append(s.TotalExGained)
+              .Append(",\"ex_spent\":").Append(s.TotalExSpent)
+              .Append(",\"ex_overflow\":").Append(s.TotalExOverflow)
+              .Append(",\"ex_overflow_events\":").Append(s.ExOverflowCount);
+        }
         sb.Append(",\"reconcile\":{\"segments\":").Append(s.Reconcile.TotalSegments)
           .Append(",\"exact\":").Append(s.Reconcile.ExactMatches)
           .Append(",\"approx\":").Append(s.Reconcile.ApproxMatches)
@@ -266,8 +313,11 @@ public static class JsonlSerializer
           .Append(",\"rumble\":").Append(JsonText.Bool(u.IsRumble))
           .Append(",\"boss\":").Append(JsonText.Bool(u.IsBoss))
           .Append(",\"cd1\":").Append(u.SkillCoolTime1)
-          .Append(",\"cd2\":").Append(u.SkillCoolTime2)
-          .Append(",\"buffs\":[");
+          .Append(",\"cd2\":").Append(u.SkillCoolTime2);
+        if (u.IsAwakening) sb.Append(",\"awake\":true");
+        if (u.SpecGaugeMax > 0) sb.Append(",\"spec_g\":").Append(u.SpecGaugeNow).Append(",\"spec_max\":").Append(u.SpecGaugeMax);
+        if (u.ExplosionLv > 0) sb.Append(",\"exp_lv\":").Append(u.ExplosionLv);
+        sb.Append(",\"buffs\":[");
         for (int i = 0; i < u.Buffs.Count; i++)
         {
             if (i > 0) sb.Append(',');
@@ -324,8 +374,10 @@ public static class JsonlSerializer
                 {
                     if (j > 0) sb.Append(',');
                     var sk = u.Skills[j];
-                    sb.Append("{\"id\":").Append(sk.SkillId)
-                      .Append(",\"name\":").Append(JsonText.Q(sk.Name))
+                    sb.Append("{\"id\":").Append(sk.SkillId);
+                    if (sk.SpecialSkillId != 0) sb.Append(",\"spec_id\":").Append(sk.SpecialSkillId);
+                    if (sk.SkillDataType != 0) sb.Append(",\"sk_type\":").Append(sk.SkillDataType);
+                    sb.Append(",\"name\":").Append(JsonText.Q(sk.Name))
                       .Append(",\"cost_ex\":").Append(sk.CostEx)
                       .Append(",\"cd\":").Append(sk.CoolTime)
                       .Append(",\"lv\":").Append(sk.Lv)

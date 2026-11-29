@@ -147,6 +147,13 @@ MUTATIONS = [
         "int maxScroll = totalRows;",
         "hud.scroll_clamp_prevents_scrolling_when_content_fits",
     ),
+    (
+        "ex_delta_overflow_sum",
+        os.path.join("Runtime", "BattleSessionStore.cs"),
+        "_totalExOverflow += rec.Overflow;",
+        "_totalExOverflow += 0;",
+        "session.ex_delta_tracks_exact_gain_spend_and_overflow",
+    ),
 ]
 
 

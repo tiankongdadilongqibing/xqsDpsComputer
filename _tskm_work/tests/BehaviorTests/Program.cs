@@ -13,7 +13,7 @@ namespace BehaviorTests;
 
 internal static class Program
 {
-    private const int ExpectedCases = 68;
+    private const int ExpectedCases = 70;
 
     private static int _passed;
     private static int _failed;
@@ -1026,6 +1026,42 @@ internal static class Program
             True(HudFormatPolicy.IsPointInsideTopRightPanel(900, 600, 1280, 720, 560, 300), "cursor inside panel");
             True(!HudFormatPolicy.IsPointInsideTopRightPanel(400, 360, 1280, 720, 560, 300), "cursor in game center must NOT scroll HUD");
             True(!HudFormatPolicy.IsPointInsideTopRightPanel(900, 100, 1280, 720, 560, 300), "cursor in bottom command bar must NOT scroll HUD");
+        });
+
+        Case("session.ex_delta_tracks_exact_gain_spend_and_overflow", () =>
+        {
+            var emitted = new List<string>();
+            var store = new BattleSessionStore(new BattleRefAllocator("exd"), (_, l) => emitted.Add(l));
+            store.BeginBattle(new BattleStartInfo { StageName = "30CT" });
+            store.RecordExDelta(new ExDeltaRecord { Ct = 5, Wave = 1, IsPlayer = true, Before = 350, Delta = 120, After = 400, MaxGauge = 400, Overflow = 70 });
+            store.RecordExDelta(new ExDeltaRecord { Ct = 5, Wave = 1, IsPlayer = true, Before = 400, Delta = -180, After = 220, MaxGauge = 400, Overflow = 0 });
+            store.RecordExDelta(new ExDeltaRecord { Ct = 6, Wave = 1, IsPlayer = false, Before = 390, Delta = 50, After = 400, MaxGauge = 400, Overflow = 40 });
+            var sum = store.EndBattle("WIN");
+            Eq(120, sum.TotalExGained);
+            Eq(180, sum.TotalExSpent);
+            Eq(70, sum.TotalExOverflow);
+            Eq(1, sum.ExOverflowCount);
+            True(emitted.Any(l => l.Contains("\"type\":\"ex_delta\"") && l.Contains("\"overflow\":70")));
+            True(emitted.Any(l => l.Contains("\"ex_overflow\":70")));
+        });
+
+        Case("hud.displays_ex_overflow_in_top_strip_and_summary", () =>
+        {
+            var snap = new TickSnapshot
+            {
+                Ct = 14, MaxCt = 30, Wave = 1,
+                PlayerTeam = new TeamSnapshot { Hp = 50000, MaxHp = 50000, ExGauge = 400, MaxExGauge = 400, RushCount = 112 },
+                EnemyTeam = new TeamSnapshot { Hp = 1000000, MaxHp = 1000000 },
+            };
+            var sum = new BattleSummaryInfo
+            {
+                BattleRef = "B-ovf-1", Result = "IN_PROGRESS", EndCt = 14, MaxCt = 30,
+                TotalExGained = 900, TotalExSpent = 720, TotalExOverflow = 145, ExOverflowCount = 3,
+            };
+            var f5 = HudFormatPolicy.BuildRows(HudViewMode.Timeline, "B-ovf-1", "30CT", true, true, snap, null, null, sum, null);
+            True(f5.Any(r => r.Text.Contains("(溢145)")), "F5 top strip must show live EX overflow");
+            var f8 = HudFormatPolicy.BuildRows(HudViewMode.Summary, "B-ovf-1", "30CT", true, true, snap, null, null, sum, null);
+            True(f8.Any(r => r.Tone == HudRowTone.Warn && r.Text.Contains("溢出浪费:145 (3次)")), "F8 summary must show EX overflow breakdown");
         });
     }
 }
