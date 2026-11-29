@@ -17,9 +17,9 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 WORK_DIR = os.path.dirname(SCRIPT_DIR)
 GAME_ROOT = os.path.dirname(WORK_DIR)
-BUILT_DLL = os.path.join(WORK_DIR, "src", "bin", "Release", "TskAnalyzer.dll")
+BUILT_DIR = os.path.join(WORK_DIR, "src", "bin", "Release")
+BUILT_DLLS = ["TskAnalyzer.dll", "TskAnalyzer.Core.dll"]
 TARGET_DIR = os.path.join(GAME_ROOT, "BepInEx", "plugins", "TskAnalyzer")
-TARGET_DLL = os.path.join(TARGET_DIR, "TskAnalyzer.dll")
 BACKUP_ROOT = os.path.join(WORK_DIR, "deploy-backup")
 
 
@@ -52,32 +52,41 @@ def main() -> int:
         print("[ERR] twinkle_starknightsX.exe is running! Close the game before replacing DLL.")
         return 2
 
-    if not os.path.exists(BUILT_DLL):
-        print(f"[ERR] built DLL not found: {BUILT_DLL}. Run dotnet build first.")
+    missing = [os.path.join(BUILT_DIR, f) for f in BUILT_DLLS if not os.path.exists(os.path.join(BUILT_DIR, f))]
+    if missing:
+        print(f"[ERR] built DLL(s) not found: {missing}. Run dotnet build first.")
         return 1
 
-    new_hash = sha256(BUILT_DLL)
-    old_hash = sha256(TARGET_DLL) if os.path.exists(TARGET_DLL) else "NONE"
-    print(f"[DEPLOY] built={new_hash[:12]} current={old_hash[:12]} dry_run={args.dry_run}")
+    new_hashes = {f: sha256(os.path.join(BUILT_DIR, f)) for f in BUILT_DLLS}
+    old_hashes = {
+        f: (sha256(os.path.join(TARGET_DIR, f)) if os.path.exists(os.path.join(TARGET_DIR, f)) else "NONE")
+        for f in BUILT_DLLS
+    }
+    for f in BUILT_DLLS:
+        print(f"[DEPLOY] {f} built={new_hashes[f][:12]} current={old_hashes[f][:12]} dry_run={args.dry_run}")
 
     if args.dry_run:
         return 0
 
     os.makedirs(TARGET_DIR, exist_ok=True)
-    if os.path.exists(TARGET_DLL):
+    existing = [f for f in BUILT_DLLS if os.path.exists(os.path.join(TARGET_DIR, f))]
+    if existing:
         ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        bdir = os.path.join(BACKUP_ROOT, f"pre-{args.tag}-{ts}-{old_hash[:8]}")
+        bdir = os.path.join(BACKUP_ROOT, f"pre-{args.tag}-{ts}-{old_hashes['TskAnalyzer.dll'][:8]}")
         os.makedirs(bdir, exist_ok=True)
-        shutil.copy2(TARGET_DLL, os.path.join(bdir, "TskAnalyzer.dll"))
-        print(f"[BACKUP] saved previous DLL to {bdir}")
+        for f in existing:
+            shutil.copy2(os.path.join(TARGET_DIR, f), os.path.join(bdir, f))
+        print(f"[BACKUP] saved previous DLL(s) to {bdir}")
 
-    shutil.copy2(BUILT_DLL, TARGET_DLL)
-    verify_hash = sha256(TARGET_DLL)
-    if verify_hash != new_hash:
-        print(f"[ERR] SHA256 mismatch after copy: {verify_hash} != {new_hash}")
-        return 3
-
-    print(f"[OK] deployed {TARGET_DLL} sha256={verify_hash[:16]}")
+    for f in BUILT_DLLS:
+        src_p = os.path.join(BUILT_DIR, f)
+        dst_p = os.path.join(TARGET_DIR, f)
+        shutil.copy2(src_p, dst_p)
+        verify_hash = sha256(dst_p)
+        if verify_hash != new_hashes[f]:
+            print(f"[ERR] SHA256 mismatch after copy for {f}: {verify_hash} != {new_hashes[f]}")
+            return 3
+        print(f"[OK] deployed {dst_p} sha256={verify_hash[:16]}")
     return 0
 
 

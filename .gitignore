@@ -7,6 +7,9 @@
 !TskAnalyzer-使用说明.txt
 !tsk_replay.py
 
+!.github/
+!.github/**
+
 !schemas/
 !schemas/**
 
@@ -16,6 +19,8 @@
 !_tskm_work/src/**
 _tskm_work/src/bin/
 _tskm_work/src/obj/
+_tskm_work/src/TskAnalyzer.Core/bin/
+_tskm_work/src/TskAnalyzer.Core/obj/
 
 !_tskm_work/tests/
 !_tskm_work/tests/**

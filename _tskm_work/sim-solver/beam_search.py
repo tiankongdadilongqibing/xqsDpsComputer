@@ -9,6 +9,7 @@ Supports:
 
 from __future__ import annotations
 
+import random
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -29,6 +30,7 @@ class BeamSearchResult:
     elapsed_ms: float
     best_state: BattleState
     top_candidates: List[BattleState]
+    tt_pruned: int = 0
 
 
 def evaluate_state(state: BattleState, objective: str) -> float:
@@ -243,14 +245,26 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
 
 
 def _state_signature(s: BattleState) -> tuple:
-    """Coarse deduplication key to keep beam diverse without wasting slots on identical states."""
+    """
+    Transposition-table signature grouping truly isomorphic states while separating
+    distinct buff/awakening/stack/damage regimes (safe for both finite-HP and infinite-HP 30CT bosses).
+    """
+    hp_or_dmg = (
+        s.total_player_damage // 50_000_000
+        if getattr(s, "infinite_hp", False)
+        else (s.enemy_hp // 1000)
+    )
+    atk_bucket = int(sum(u.atk_pct_sum() for u in s.allies if not u.dead) // 100)
+    vuln_bucket = int(sum(e.dmg_taken_up_pct() for e in s.enemies if not e.dead) // 50)
     return (
         s.ct,
         s.wave,
-        s.enemy_hp // 1000,
+        hp_or_dmg,
         s.player_ex // 10,
         s.player_rush // 5,
-        tuple((u.ct_pos, u.is_charge, u.is_stun) for u in s.allies),
+        atk_bucket,
+        vuln_bucket,
+        tuple((u.ct_pos, u.is_charge, u.is_stun, u.is_awakening, u.stack_level) for u in s.allies),
     )
 
 
@@ -275,13 +289,15 @@ def run_beam_search(
     beam: List[BattleState] = [root]
     finished: List[BattleState] = []
     explored = 1
+    tt_pruned = 0
+    # Cross-depth transposition table: sig -> best heuristic score seen so far (best-score wins!)
+    global_tt: Dict[tuple, float] = {}
 
     for _depth in range(max_decisions):
         if deadline is not None and time.perf_counter() >= deadline:
             break
 
-        next_pool: List[BattleState] = []
-        seen = set()
+        layer_best: Dict[tuple, Tuple[float, BattleState]] = {}
 
         for st in beam:
             if deadline is not None and time.perf_counter() >= deadline:
@@ -306,14 +322,22 @@ def run_beam_search(
                     finished.append(child)
                 else:
                     sig = _state_signature(child)
-                    if sig not in seen:
-                        seen.add(sig)
-                        next_pool.append(child)
+                    score = evaluate_state(child, objective)
+                    prev_global = global_tt.get(sig)
+                    if prev_global is not None and score <= prev_global:
+                        tt_pruned += 1
+                        continue
+                    prev_layer = layer_best.get(sig)
+                    if prev_layer is not None and score <= prev_layer[0]:
+                        tt_pruned += 1
+                        continue
+                    global_tt[sig] = score
+                    layer_best[sig] = (score, child)
 
-        if not next_pool:
+        if not layer_best:
             break
-        next_pool.sort(key=lambda s: evaluate_state(s, objective), reverse=True)
-        beam = next_pool[:beam_width]
+        ranked = sorted(layer_best.values(), key=lambda pair: pair[0], reverse=True)
+        beam = [st for _sc, st in ranked[:beam_width]]
 
     all_candidates = finished + beam
     all_candidates.sort(key=lambda s: evaluate_state(s, objective), reverse=True)
@@ -326,4 +350,82 @@ def run_beam_search(
         elapsed_ms=round(elapsed_ms, 2),
         best_state=best,
         top_candidates=all_candidates[:5],
+        tt_pruned=tt_pruned,
     )
+
+
+def evaluate_plan_robustness(
+    initial_state: BattleState,
+    decisions: List[ActionDecision],
+    objective: str = "total_war",
+    trials: int = 12,
+    base_seed: int = 42,
+) -> dict:
+    """
+    Evaluate how robust a recommended plan is under random baseCT rolls (for teams without 100% fastest-CT lock).
+    Returns pass_rate_pct, fail_rate_pct, dmg_p10/p50/p90, and avg_ct_drift.
+    """
+    if not decisions or trials <= 0:
+        return {
+            "trials": 0,
+            "all_fastest_locked": all(u.fastest_ct_lock for u in initial_state.allies),
+            "pass_rate_pct": 100.0,
+            "fail_rate_pct": 0.0,
+            "dmg_p10": initial_state.total_player_damage,
+            "dmg_p50": initial_state.total_player_damage,
+            "dmg_p90": initial_state.total_player_damage,
+            "avg_ct_drift": 0.0,
+        }
+
+    all_locked = all(u.fastest_ct_lock or u.min_wt >= u.max_wt for u in initial_state.allies)
+    min_w = min((u.min_wt for u in initial_state.allies), default=12)
+    max_w = max((u.max_wt for u in initial_state.allies), default=16)
+
+    dmgs: List[int] = []
+    results: List[str] = []
+    drifts: List[float] = []
+
+    for t in range(trials):
+        rng = random.Random(base_seed + t * 9973)
+        # Generate a deterministic random baseCT stream long enough for the whole plan
+        rand_stream = [rng.randint(min_w, max_w) for _ in range(max(40, len(decisions) * 6))]
+        st = initial_state.clone()
+        step_until_player_decision(st)
+        ct_drift_sum = 0
+        steps_ran = 0
+        for dec in decisions:
+            if st.done:
+                break
+            if dec.ct > 0:
+                ct_drift_sum += abs(st.ct - dec.ct)
+            apply_player_decision(st, dec, recorded_base_cts=rand_stream)
+            step_until_player_decision(st)
+            steps_ran += 1
+        dmgs.append(st.total_player_damage)
+        results.append(st.result)
+        drifts.append(ct_drift_sum / max(1, steps_ran))
+
+    dmgs_sorted = sorted(dmgs)
+
+    def _q(pct: float) -> int:
+        idx = min(len(dmgs_sorted) - 1, max(0, int(round((pct / 100.0) * (len(dmgs_sorted) - 1)))))
+        return dmgs_sorted[idx]
+
+    p50 = _q(50)
+    dmg_floor = int(p50 * 0.85)
+    passed = sum(
+        1
+        for d, r in zip(dmgs, results)
+        if r != "LOSE" and (d >= dmg_floor or (objective == "fastest_clear" and r == "WIN"))
+    )
+    pass_rate = round((passed * 100.0) / float(trials), 1)
+    return {
+        "trials": trials,
+        "all_fastest_locked": all_locked,
+        "pass_rate_pct": pass_rate,
+        "fail_rate_pct": round(100.0 - pass_rate, 1),
+        "dmg_p10": _q(10),
+        "dmg_p50": p50,
+        "dmg_p90": _q(90),
+        "avg_ct_drift": round(sum(drifts) / max(1, len(drifts)), 2),
+    }

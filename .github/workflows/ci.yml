@@ -1,0 +1,42 @@
+name: TskAnalyzer CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  core-and-solver:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 6
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 6.0.x
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build pure net6.0 TskAnalyzer.Core (zero Unity/IL2CPP gate)
+        run: dotnet build _tskm_work/src/TskAnalyzer.Core/TskAnalyzer.Core.csproj -c Release -warnaserror
+
+      - name: Run C# BehaviorTests (70+ cases + cross-language mechanics parity)
+        run: dotnet run --project _tskm_work/tests/BehaviorTests/BehaviorTests.csproj -c Release -- --quiet
+
+      - name: Run C# Mutation Negative-Control Gate (19 mutations)
+        run: python _tskm_work/tests/negative_control.py
+
+      - name: Run Python sim-solver unit tests
+        run: python -m unittest discover -s _tskm_work/sim-solver -p "test_*.py" -v
+
+      - name: Strict L1 calibration gate on multi-wave Golden Fixture
+        run: python _tskm_work/sim-solver/reconcile_replay.py _tskm_work/tests/fixtures/golden_multiwave_strict.jsonl --calibrate-only --strict
+
+      - name: End-to-end replay + HTML/MD/JSON + EX audit on 30CT infinite-HP Golden Fixture
+        run: python tsk_replay.py --input _tskm_work/tests/fixtures/golden_30ct_infinite_hp.jsonl --format all --beam 12 --max-steps 20 --out-dir /tmp/tsk_ci_reports

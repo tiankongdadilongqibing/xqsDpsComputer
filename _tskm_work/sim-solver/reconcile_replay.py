@@ -18,7 +18,7 @@ from typing import Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from beam_search import BeamSearchResult, run_beam_search
+from beam_search import BeamSearchResult, evaluate_plan_robustness, run_beam_search
 from ex_audit import audit_ex_allocation
 from engine import (
     ActionDecision,
@@ -371,11 +371,20 @@ def analyze_battle_file(
         )
         opt = beam_res.best_state
         explored_nodes = beam_res.explored_nodes
+        tt_pruned = beam_res.tt_pruned
         eff_beam_w = beam_res.beam_width
+        robustness = evaluate_plan_robustness(
+            init_state,
+            [h.decision for h in opt.history],
+            objective=objective,
+            trials=12,
+        )
     else:
         opt = actual_replay
         explored_nodes = 0
+        tt_pruned = 0
         eff_beam_w = 0
+        robustness = None
 
     unit_names = {u.slot: u.name for u in init_state.allies}
 
@@ -451,7 +460,9 @@ def analyze_battle_file(
             "result": opt.result,
             "steps": len(opt_hist),
             "explored_nodes": explored_nodes,
+            "tt_pruned": tt_pruned,
             "beam_width": eff_beam_w,
+            "robustness": robustness,
             "end_ct": opt.ct,
             "remaining_ct": max(0, opt.max_ct - opt.ct),
             "total_damage": opt.total_player_damage,
@@ -475,13 +486,37 @@ def render_markdown_report(report: dict) -> str:
     cal = report.get("calibration", {})
     act = report["actual_replay"]
     opt = report["optimal_strategy"]
+    unmodeled = cal.get("unmodeled_effects", []) or []
+    rob = opt.get("robustness") or {}
+    rob_str = (
+        f" | 推荐轴鲁棒性: 稳健率 `{rob['pass_rate_pct']:.1f}%` (翻车率 `{rob['fail_rate_pct']:.1f}%`, "
+        f"P10/P50/P90={rob['dmg_p10']:,}/{rob['dmg_p50']:,}/{rob['dmg_p90']:,}, {rob['trials']}种子)"
+        if rob.get("trials")
+        else ""
+    )
     lines = [
         f"# 战后最优策略复盘报告 — {report['battle_ref']} ({report['stage_name'] or report['file']})",
         "",
-        f"- **优化目标**: `{report['objective']}` (Beam Width = `{opt['beam_width']}`, 搜索节点 = `{opt['explored_nodes']}`)",
+        f"- **优化目标**: `{report['objective']}` (Beam Width = `{opt['beam_width']}`, 搜索节点 = `{opt['explored_nodes']}`, TT去重剪枝 = `{opt.get('tt_pruned', 0)}`){rob_str}",
         f"- **对账校验**: 段数={rec['total_segments']}, 精确={rec['exact_matches']}, 近似={rec['approx_matches']}, 未解={rec['unexplained']}, C#/Python公式漂移={rec['max_cs_py_drift']*100:.4f}%, HP残差={rec['cs_residual_hp']}",
-        f"- **逐 Tick 校准 ({cal.get('tier', 'L1')})**: 总伤相对误差={cal.get('total_dmg_rel_err', 0.0)*100:.2f}%, CT偏差={cal.get('ct_mismatch_count', 0)}, EX偏差={cal.get('ex_mismatch_count', 0)}, 未建模词条={len(cal.get('unmodeled_effects', []))}",
+        f"- **逐 Tick 校准 ({cal.get('tier', 'L1')})**: 总伤相对误差={cal.get('total_dmg_rel_err', 0.0)*100:.2f}%, CT偏差={cal.get('ct_mismatch_count', 0)}, EX偏差={cal.get('ex_mismatch_count', 0)}, 未建模词条={len(unmodeled)}",
         "",
+    ]
+    if unmodeled:
+        lines.extend([
+            "> [!WARNING]",
+            f"> **检出 {len(unmodeled)} 条未知技能词条 (`unmodeled_effects`)**：请将以下 `effect_type` 补充至 `_tskm_work/sim-solver/skill_interpreter.py` 或 `_tskm_work/sim-solver/skills/overrides.json`。",
+            "",
+            "| 角色 | Skill ID | 技能名 | 未知 `effect_type` | `v1` | `target` |",
+            "| :--- | ---: | :--- | ---: | ---: | ---: |",
+        ])
+        for u in unmodeled:
+            lines.append(
+                f"| {u.get('unit', '')} | {u.get('skill_id', 0)} | {u.get('skill', '')} | `{u.get('effect_type', 0)}` | {u.get('v1', 0)} | {u.get('target', 0)} |"
+            )
+        lines.append("")
+
+    lines.extend([
         "## 1. 实战模拟 vs 最优解总览",
         "",
         "| 指标 | 实战操作轴 (模拟回放) | 最优解操作轴 (Beam Search) | 提升差值 |",
@@ -494,7 +529,7 @@ def render_markdown_report(report: dict) -> str:
         f"| 最大 RUSH | {act['max_rush']} | {opt['max_rush']} | {opt['max_rush'] - act['max_rush']:+d} |",
         f"| 总力战估算分 | {act['total_war_score']:,.1f} | {opt['total_war_score']:,.1f} | {opt['score_gain']:+,.1f} |",
         "",
-    ]
+    ])
 
     mistakes = report.get("mistakes", [])
     if mistakes:

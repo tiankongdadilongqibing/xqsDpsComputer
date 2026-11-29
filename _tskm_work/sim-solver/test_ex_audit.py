@@ -265,6 +265,53 @@ class ExAuditTests(unittest.TestCase):
         # Must credit 414 Target (+50% independent F bracket) marginal buff damage > 0!
         self.assertGreater(entry["buff_marginal_dmg"], 100_000_000)
 
+    def test_unmodeled_alert_and_tt_robustness_upgrades(self) -> None:
+        from beam_search import evaluate_plan_robustness, run_beam_search
+        from html_report import render_html_report
+        from reconcile_replay import render_markdown_report
+        from skill_interpreter import audit_skill_effects
+
+        # 1. Unknown effect_type on specific_skills is caught and surfaces in both MD & HTML banners
+        u0 = SimUnit(
+            slot=0, is_player=True, unit_id=3001, name="NewLimited", base_atk=5000, ct_pos=3, min_wt=11, max_wt=15,
+            skills=[SimSkill(skill_id=301, name="BaseAtk", cost_ex=90, effects=[SimEffect(effect_type=100, v1=25000, target=2)])],
+            specific_skills=[SimSkill(skill_id=302, name="FutureSpec", cost_ex=180, effects=[SimEffect(effect_type=99999, v1=5000, target=3)])],
+        )
+        en = SimUnit(slot=0, is_player=False, unit_id=9001, name="Boss", base_atk=500, ct_pos=15)
+        unmod = audit_skill_effects([u0, en])
+        self.assertEqual(len(unmod), 1)
+        self.assertEqual(unmod[0].effect_type, 99999)
+
+        # 2. Beam Search best-score TT & multi-seed baseCT robustness assessment
+        st = BattleState(ct=0, max_ct=30, player_ex=300, enemy_hp=500000, enemy_max_hp=500000, allies=[u0], enemies=[en])
+        bres = run_beam_search(st, objective="max_damage", beam_width=8, max_decisions=6)
+        self.assertGreater(bres.explored_nodes, 1)
+        rob = evaluate_plan_robustness(st, [h.decision for h in bres.best_state.history], objective="max_damage", trials=8)
+        self.assertEqual(rob["trials"], 8)
+        self.assertFalse(rob["all_fastest_locked"])
+        self.assertGreaterEqual(rob["dmg_p90"], rob["dmg_p50"])
+        self.assertGreaterEqual(rob["dmg_p50"], rob["dmg_p10"])
+
+        # 3. Markdown & HTML explicitly render the unmodeled warning banner and robustness stats
+        fake_report = {
+            "file": "t.jsonl", "battle_ref": "B-test", "stage_name": "Test", "objective": "total_war",
+            "reconcile": {"total_segments": 1, "exact_matches": 1, "approx_matches": 0, "unexplained": 0, "max_cs_py_drift": 0.0, "cs_residual_hp": 0},
+            "calibration": {"tier": "L2", "l1_gate_pass": False, "total_dmg_rel_err": 0.0, "ct_mismatch_count": 0, "ex_mismatch_count": 0, "unmodeled_effects": [
+                {"unit": "NewLimited", "skill_id": 302, "skill": "FutureSpec", "effect_type": 99999, "v1": 5000, "target": 3}
+            ]},
+            "actual_replay": {"result": "WIN", "end_ct": 10, "remaining_ct": 20, "total_damage": 1000, "max_turn_damage": 1000, "overkill": 0, "max_rush": 2, "total_war_score": 100.0, "timeline": []},
+            "optimal_strategy": {"result": "WIN", "beam_width": 8, "explored_nodes": bres.explored_nodes, "tt_pruned": bres.tt_pruned, "robustness": rob, "end_ct": 10, "remaining_ct": 20, "total_damage": 1200, "max_turn_damage": 1200, "overkill": 0, "max_rush": 3, "total_war_score": 120.0, "score_gain": 20.0, "damage_gain": 200, "timeline": []},
+            "divergences": [], "mistakes": [], "ex_audit": {},
+        }
+        md = render_markdown_report(fake_report)
+        self.assertIn("[!WARNING]", md)
+        self.assertIn("99999", md)
+        self.assertIn("稳健率", md)
+        html_doc = render_html_report(fake_report)
+        self.assertIn("unmodeled-banner", html_doc)
+        self.assertIn("99999", html_doc)
+        self.assertIn("推荐轴鲁棒性", html_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,19 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Pure net6.0 core logic lives in TskAnalyzer.Core (compiler-enforced zero IL2CPP leakage) -->
+    <ProjectReference Include="TskAnalyzer.Core\TskAnalyzer.Core.csproj" />
+    <Compile Remove="TskAnalyzer.Core\**" />
+    <Compile Remove="BuildInfo.cs" />
+    <Compile Remove="Model\**" />
+    <Compile Remove="Policy\**" />
+    <Compile Remove="Runtime\**" />
+    <Compile Remove="Output\JsonText.cs" />
+    <Compile Remove="Output\JsonlSerializer.cs" />
+    <Compile Remove="Output\AsyncJsonlWriter.cs" />
+    <Compile Remove="Output\LocalAdvisorClient.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <Reference Include="BepInEx.Core">
       <HintPath>$(BepInExCoreDir)\BepInEx.Core.dll</HintPath>
       <Private>false</Private>

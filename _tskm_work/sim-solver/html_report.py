@@ -122,6 +122,12 @@ def render_html_report(report: dict) -> str:
     background: var(--panel2); border: 1px solid var(--border); color: var(--purple);
   }}
   .empty {{ color: var(--muted); font-size: 13px; padding: 8px 0; }}
+  .alert-banner {{
+    background: rgba(210, 153, 34, 0.14); border: 1px solid var(--orange); border-radius: 10px;
+    padding: 12px 16px; margin-bottom: 16px;
+  }}
+  .alert-banner h3 {{ margin: 0 0 6px 0; font-size: 14px; color: var(--gold); }}
+  .alert-banner p {{ margin: 0 0 8px 0; font-size: 12px; color: var(--text); }}
 </style>
 </head>
 <body>
@@ -133,6 +139,8 @@ def render_html_report(report: dict) -> str:
     </div>
     <div id="hdr-badges"></div>
   </header>
+
+  <div id="unmodeled-banner"></div>
 
   <div class="kpi-grid" id="kpi-grid"></div>
 
@@ -178,16 +186,29 @@ def render_html_report(report: dict) -> str:
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;"}}[c]));
 
   document.getElementById("hdr-meta").textContent =
-    `目标: ${{data.objective}} | Beam=${{opt.beam_width || 0}} | 搜索节点=${{opt.explored_nodes || 0}} | C#/Py公式漂移=${{((rec.max_cs_py_drift||0)*100).toFixed(4)}}% | HP残差=${{rec.cs_residual_hp||0}}`;
+    `目标: ${{data.objective}} | Beam=${{opt.beam_width || 0}} | 搜索节点=${{opt.explored_nodes || 0}} (TT剪枝=${{opt.tt_pruned || 0}}) | C#/Py公式漂移=${{((rec.max_cs_py_drift||0)*100).toFixed(4)}}% | HP残差=${{rec.cs_residual_hp||0}}`;
 
   const calOk = cal.l1_gate_pass;
+  const unmodeled = cal.unmodeled_effects || [];
   document.getElementById("hdr-badges").innerHTML =
     `<span class="badge ${{calOk ? 'ok' : 'warn'}}">校准 ${{esc(cal.tier || 'L1')}} · 误差 ${{((cal.total_dmg_rel_err||0)*100).toFixed(2)}}%</span>` +
     `<span class="badge ${{(cal.ct_mismatch_count||0)===0 ? 'ok' : 'warn'}}">CT偏差 ${{cal.ct_mismatch_count||0}}</span>` +
+    `<span class="badge ${{unmodeled.length===0 ? 'ok' : 'warn'}}">未知词条 ${{unmodeled.length}}</span>` +
     `<span class="badge ${{mistakes.length===0 ? 'ok' : 'err'}}">检出失误 ${{mistakes.length}}</span>`;
+
+  const uBanner = document.getElementById("unmodeled-banner");
+  if (unmodeled.length) {{
+    uBanner.innerHTML = `<div class="alert-banner">` +
+      `<h3>⚠ 检出 ${{unmodeled.length}} 条未知技能词条（Server-SSOT 显式报警）</h3>` +
+      `<p>以下 <code>effect_type</code> 尚未在 <code>skill_interpreter.py</code> 建模，请补充解析规则或写入 <code>skills/overrides.json</code>：</p>` +
+      `<table><thead><tr><th>角色</th><th class="num">Skill ID</th><th>技能名</th><th class="num">未知 effect_type</th><th class="num">v1</th><th class="num">target</th></tr></thead><tbody>` +
+      unmodeled.map(u => `<tr><td>${{esc(u.unit)}}</td><td class="num">${{u.skill_id}}</td><td>${{esc(u.skill)}}</td><td class="num"><code>${{u.effect_type}}</code></td><td class="num">${{u.v1}}</td><td class="num">${{u.target}}</td></tr>`).join("") +
+      `</tbody></table></div>`;
+  }}
 
   const scoreGain = Number(opt.score_gain || 0);
   const dmgGain = Number(opt.damage_gain || 0);
+  const rob = opt.robustness || null;
   const kpis = [
     ["总伤害 (实战 → 最优)", `${{fmt(act.total_damage)}} → ${{fmt(opt.total_damage)}}`, `${{dmgGain >= 0 ? '+' : ''}}${{fmt(dmgGain)}}`, dmgGain >= 0 ? "pos" : "neg"],
     ["最大单回合伤害", `${{fmt(act.max_turn_damage)}} → ${{fmt(opt.max_turn_damage)}}`, `差值 ${{fmt((opt.max_turn_damage||0)-(act.max_turn_damage||0))}}`, ""],
@@ -195,6 +216,14 @@ def render_html_report(report: dict) -> str:
     ["总力战估算分差", `${{fmt(Math.round(act.total_war_score||0))}} → ${{fmt(Math.round(opt.total_war_score||0))}}`, `${{scoreGain >= 0 ? '+' : ''}}${{scoreGain.toFixed(1)}} 分`, scoreGain >= 0 ? "pos" : "neg"],
     ["结束 CT / 剩余 CT", `${{act.end_ct||0}} / ${{act.remaining_ct||0}} → ${{opt.end_ct||0}} / ${{opt.remaining_ct||0}}`, `结果: ${{act.result}} → ${{opt.result}}`, ""]
   ];
+  if (rob && rob.trials > 0) {{
+    kpis.push([
+      "推荐轴鲁棒性 (随机baseCT)",
+      `稳健 ${{Number(rob.pass_rate_pct||0).toFixed(1)}}% / 翻车 ${{Number(rob.fail_rate_pct||0).toFixed(1)}}%`,
+      `P10/P50/P90: ${{fmt(rob.dmg_p10)}} / ${{fmt(rob.dmg_p50)}} / ${{fmt(rob.dmg_p90)}}`,
+      (rob.fail_rate_pct || 0) <= 15 ? "pos" : "neg"
+    ]);
+  }}
   document.getElementById("kpi-grid").innerHTML = kpis.map(([l,v,s,cls]) =>
     `<div class="kpi"><div class="label">${{esc(l)}}</div><div class="val">${{esc(v)}}</div><div class="sub ${{cls}}">${{esc(s)}}</div></div>`
   ).join("");

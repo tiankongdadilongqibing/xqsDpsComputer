@@ -297,11 +297,12 @@ def resolve_enemy_targets(target_type: int, primary_target, alive_enemies: list)
 
 
 def audit_skill_effects(units: list) -> List[UnmodeledEffect]:
-    """Scan all active skills on units and report any unrecognized effect_type."""
+    """Scan all active and specific/awakening skills on units and report any unrecognized effect_type."""
     unmodeled: List[UnmodeledEffect] = []
     seen = set()
     for u in units:
-        for sk in getattr(u, "skills", []):
+        all_skills = list(getattr(u, "skills", []) or []) + list(getattr(u, "specific_skills", []) or [])
+        for sk in all_skills:
             for ef in getattr(sk, "effects", []):
                 et = int(getattr(ef, "effect_type", 0))
                 if et > 0 and et not in ALL_KNOWN_EFFECT_TYPES:

@@ -175,8 +175,8 @@ def run_tests(src_root: str, nuget_cfg: str) -> tuple[int, str]:
     pb = subprocess.run(build_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     if pb.returncode != 0:
         return pb.returncode, (pb.stdout or "") + "\n" + (pb.stderr or "")
-    exe = os.path.join(os.path.dirname(TESTS_PROJ), "bin", "Release", "net6.0", "BehaviorTests.exe")
-    pr = subprocess.run([exe, "--quiet"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+    dll = os.path.join(os.path.dirname(TESTS_PROJ), "bin", "Release", "net6.0", "BehaviorTests.dll")
+    pr = subprocess.run([DOTNET_EXE, dll, "--quiet"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     return pr.returncode, (pr.stdout or "") + "\n" + (pr.stderr or "")
 
 

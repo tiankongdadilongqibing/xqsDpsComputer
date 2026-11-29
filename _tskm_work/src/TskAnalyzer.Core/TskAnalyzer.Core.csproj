@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>TskAnalyzer.Core</AssemblyName>
+    <RootNamespace>TskAnalyzer</RootNamespace>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- Pure net6.0 boundary: zero Unity/BepInEx/IL2CPP references allowed here -->
+    <SrcRoot Condition="'$(SrcRoot)' == ''">..</SrcRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(SrcRoot)\BuildInfo.cs" Link="BuildInfo.cs" />
+    <Compile Include="$(SrcRoot)\Model\BattleRef.cs" Link="Model\BattleRef.cs" />
+    <Compile Include="$(SrcRoot)\Model\BattleModels.cs" Link="Model\BattleModels.cs" />
+    <Compile Include="$(SrcRoot)\Policy\CtTimelinePolicy.cs" Link="Policy\CtTimelinePolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\DamageFormulaPolicy.cs" Link="Policy\DamageFormulaPolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\BuffCatalogPolicy.cs" Link="Policy\BuffCatalogPolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\ReconcilePolicy.cs" Link="Policy\ReconcilePolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\HudFormatPolicy.cs" Link="Policy\HudFormatPolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\NetworkDedupPolicy.cs" Link="Policy\NetworkDedupPolicy.cs" />
+    <Compile Include="$(SrcRoot)\Runtime\AttackSnapshotBuffer.cs" Link="Runtime\AttackSnapshotBuffer.cs" />
+    <Compile Include="$(SrcRoot)\Runtime\BattleSessionStore.cs" Link="Runtime\BattleSessionStore.cs" />
+    <Compile Include="$(SrcRoot)\Output\JsonText.cs" Link="Output\JsonText.cs" />
+    <Compile Include="$(SrcRoot)\Output\JsonlSerializer.cs" Link="Output\JsonlSerializer.cs" />
+    <Compile Include="$(SrcRoot)\Output\AsyncJsonlWriter.cs" Link="Output\AsyncJsonlWriter.cs" />
+    <Compile Include="$(SrcRoot)\Output\LocalAdvisorClient.cs" Link="Output\LocalAdvisorClient.cs" />
+  </ItemGroup>
+</Project>
