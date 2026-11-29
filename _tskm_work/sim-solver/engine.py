@@ -689,7 +689,17 @@ def build_initial_state_from_jsonl(events: List[dict]) -> Tuple[BattleState, Lis
         raise ValueError("JSONL missing battle_start event")
     start = starts[-1]
 
-    first_tick = next((e for e in events if e.get("type") == "tick_snapshot"), None)
+    # Prefer the first tick_snapshot after QTE/Move where enemy HP is actually populated (> 0)
+    tick_events = [e for e in events if e.get("type") == "tick_snapshot"]
+    first_tick = next(
+        (e for e in tick_events if e.get("phase") == "AfterQTE" and int(e.get("enemy_team", {}).get("hp", 0) or 0) > 0),
+        None,
+    )
+    if first_tick is None:
+        first_tick = next(
+            (e for e in tick_events if int(e.get("enemy_team", {}).get("hp", 0) or 0) > 0),
+            tick_events[0] if tick_events else None,
+        )
 
     limit_ct = int(start.get("time_limit_ct", 180) or 180)
     # Infer CT limit from stage_name like "上級：30CT" if battle_start predated WaveInitialize

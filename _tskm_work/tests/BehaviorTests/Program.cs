@@ -13,7 +13,7 @@ namespace BehaviorTests;
 
 internal static class Program
 {
-    private const int ExpectedCases = 47;
+    private const int ExpectedCases = 53;
 
     private static int _passed;
     private static int _failed;
@@ -333,6 +333,20 @@ internal static class Program
                 new BuffSnapshot { SkillType = 304, Value1 = 2000 }, // -20%
             };
             Near(30.0, BuffCatalogPolicy.SummarizeUnitBuffs(buffs).DmgTakenPct, 1e-9);
+        });
+
+        Case("buff.adv_and_stun_dmg_bonuses", () =>
+        {
+            var buffs = new List<BuffSnapshot>
+            {
+                new BuffSnapshot { SkillType = 2000, Value1 = 5000 },  // +50% advantage dmg
+                new BuffSnapshot { SkillType = 3003, Value1 = 3342 },  // +33.42% enchant advantage dmg
+                new BuffSnapshot { SkillType = 3004, Value1 = 2500 },  // +25% stun dmg
+                new BuffSnapshot { SkillType = 30006, Value1 = 100 },  // Deity flag (not % dmg)
+            };
+            var s = BuffCatalogPolicy.SummarizeUnitBuffs(buffs);
+            Near(83.42, s.AdvDmgPct, 1e-6);
+            Near(25.0, s.StunDmgPct, 1e-6);
         });
     }
 
@@ -660,6 +674,86 @@ internal static class Program
             store.RecordHookHit("dmgSkill");
             store.RecordHookHit("move");
             Eq("dmgSkill=2 move=1", store.FormatHeartbeat());
+        });
+
+        Case("hud.visual_width_cjk_vs_ascii", () =>
+        {
+            Eq(5, HudFormatPolicy.VisualWidth("ATK+1"));
+            Eq(8, HudFormatPolicy.VisualWidth("暴击伤害"));
+            Eq(8, HudFormatPolicy.VisualWidth("暴伤+50%"));
+        });
+
+        Case("hud.wrap_rows_preserves_all_text_and_indents", () =>
+        {
+            string longBuff = "[我1] ヴィーナス《神光》 (Buff数:14) ATK+1250% 暴率+100% 暴伤+450% CT-35% 易伤+120% 异名+70% [OverRush]";
+            var wrapped = HudFormatPolicy.WrapRows(new[] { new HudRow(longBuff, HudRowTone.Ally) }, maxCols: 44);
+            True(wrapped.Count >= 3, "long buff line must wrap into multiple lines");
+            foreach (var r in wrapped)
+            {
+                True(HudFormatPolicy.VisualWidth(r.Text) <= 44, $"wrapped line exceeds maxCols: {r.Text}");
+                Eq(HudRowTone.Ally, r.Tone);
+            }
+            True(wrapped[1].Text.StartsWith("  "), "continuation line must be indented");
+            string joined = string.Concat(wrapped.Select(x => x.Text.Replace(" ", "")));
+            True(joined.Contains("[OverRush]"), "no trailing text may be lost after wrapping");
+            True(joined.Contains("ATK+1250%"), "no mid-line text may be lost");
+        });
+
+        Case("hud.dynamic_panel_width_expands_and_clamps", () =>
+        {
+            var shortRows = new[] { new HudRow("Short", HudRowTone.Header) };
+            float wShort = HudFormatPolicy.ComputePanelWidthPx(shortRows, minWidth: 460f, maxWidth: 920f);
+            Near(460f, wShort, 1e-3, "short text clamps to minWidth");
+
+            var medRows = new[] { new HudRow(new string('A', 95), HudRowTone.Ally) };
+            float wMed = HudFormatPolicy.ComputePanelWidthPx(medRows, minWidth: 460f, maxWidth: 920f);
+            True(wMed > 650f && wMed < 920f, $"medium text must expand background panel: {wMed}");
+
+            var hugeRows = new[] { new HudRow(new string('B', 200), HudRowTone.Ally) };
+            float wHuge = HudFormatPolicy.ComputePanelWidthPx(hugeRows, minWidth: 460f, maxWidth: 920f);
+            Near(920f, wHuge, 1e-3, "huge text clamps to maxWidth so wrapping kicks in");
+        });
+
+        Case("dmg.predict_next_hit_ex_gain_matches_live_log", () =>
+        {
+            // Verified against real 190F log (B-261129-185607-0016.jsonl):
+            // Rio (ex_rate=115) -> Normal +58, Charge +144, Charged Attack +72
+            var rio = DamageFormulaPolicy.PredictNextHitExGain(115, 0, isCharging: false);
+            Eq(58, rio.NextAttackEx);
+            Eq(144, rio.NextChargeEx);
+            var rioChg = DamageFormulaPolicy.PredictNextHitExGain(115, 0, isCharging: true);
+            Eq(72, rioChg.NextAttackEx);
+            Eq(0, rioChg.NextChargeEx);
+
+            // Nezemain (ex_rate=252) -> Normal +94, Fiona (168) -> +72, Meruel (154) -> +68
+            Eq(94, DamageFormulaPolicy.PredictNextHitExGain(252, 0, false).NextAttackEx);
+            Eq(72, DamageFormulaPolicy.PredictNextHitExGain(168, 0, false).NextAttackEx);
+            Eq(68, DamageFormulaPolicy.PredictNextHitExGain(154, 0, false).NextAttackEx);
+
+            // Skill buff +60 (Fiona EX1) -> Rio 115+60=175 => ceil(275/3.75) = 74
+            Eq(74, DamageFormulaPolicy.PredictNextHitExGain(115, 60, false).NextAttackEx);
+            // Skill buff cap 300: 115 + min(300, 500) = 415 => ceil(515/3.0) = 172
+            Eq(172, DamageFormulaPolicy.PredictNextHitExGain(115, 500, true).NextAttackEx);
+        });
+
+        Case("hud.timeline_displays_next_hit_ex_prediction", () =>
+        {
+            var snap = new TickSnapshot
+            {
+                Ct = 5, MaxCt = 180, Wave = 1,
+                PlayerTeam = new TeamSnapshot { Hp = 50000, MaxHp = 50000, ExGauge = 200, MaxExGauge = 400 },
+                EnemyTeam = new TeamSnapshot { Hp = 100000, MaxHp = 100000 },
+                Units = new List<UnitSnapshot>
+                {
+                    new UnitSnapshot { SlotIndex = 0, IsPlayer = true, Name = "梨緒", BattleAtk = 4000, BaseExRate = 115, CtPos = 2, IsCharge = false },
+                    new UnitSnapshot { SlotIndex = 1, IsPlayer = true, Name = "フィオナ", BattleAtk = 5000, BaseExRate = 168, CtPos = 4, IsCharge = true,
+                        Buffs = new List<BuffSnapshot> { new BuffSnapshot { SkillType = 339, Value1 = 60, RemainingCt = 20 } } },
+                }
+            };
+            var rows = HudFormatPolicy.BuildRows(HudViewMode.Timeline, "B-ex-1", "S1", true, false, snap, null, null, null, null);
+            True(rows.Any(r => r.Text.Contains("下击EX:+58/蓄+144")), "normal ally must show normal/charge EX prediction");
+            // Fiona charging with 168 + 60 = 228 -> ceil(328/3.0) = 110
+            True(rows.Any(r => r.Text.Contains("下击EX:+110(蓄力)")), "charging ally must show charged attack EX prediction");
         });
     }
 }

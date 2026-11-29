@@ -225,6 +225,7 @@ public static class JsonlSerializer
           .Append(",\"battle_atk\":").Append(u.BattleAtk)
           .Append(",\"crit\":").Append(u.Critical)
           .Append(",\"weight\":").Append(u.Weight)
+          .Append(",\"base_ex_rate\":").Append(u.BaseExRate)
           .Append(",\"ct_pos\":").Append(u.CtPos)
           .Append(",\"prev_ct_pos\":").Append(u.PrevCtPos)
           .Append(",\"raw_ct\":").Append(u.RawCtField)

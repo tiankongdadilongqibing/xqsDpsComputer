@@ -193,9 +193,30 @@ public static class DamageFormulaPolicy
     public static int ComputeExGain(double baseAndEquipExUp, double skillExUpBuff, double baseDivisor)
     {
         if (baseDivisor <= 0.0) return 0;
-        double cappedSkillBuff = Math.Min(ExRateBuffCap, Math.Max(0.0, skillExUpBuff));
-        double totalExUp = Math.Max(0.0, baseAndEquipExUp) + cappedSkillBuff;
+        double cappedSkillBuff = Math.Min(ExRateBuffCap, skillExUpBuff);
+        double totalExUp = Math.Max(0.0, Math.Max(0.0, baseAndEquipExUp) + cappedSkillBuff);
         return (int)Math.Ceiling((100.0 + totalExUp) / baseDivisor - 1e-9);
+    }
+
+    /// <summary>
+    /// Predict a unit's next-hit EX gain given base+equip EX上昇, live skill EX上昇 buff sum,
+    /// and current charging state:
+    ///   - Charging: can only Attack next (divisor 3.0 -> +25% EX vs normal), NextChargeEx = 0
+    ///   - Not charging: Attack gives divisor 3.75, Charge gives divisor 1.5 (2.5x normal)
+    /// </summary>
+    public static (int NextAttackEx, int NextChargeEx) PredictNextHitExGain(
+        int baseAndEquipExUp,
+        double skillExUpBuff,
+        bool isCharging)
+    {
+        if (isCharging)
+        {
+            return (ComputeExGain(baseAndEquipExUp, skillExUpBuff, 3.0), 0);
+        }
+        return (
+            ComputeExGain(baseAndEquipExUp, skillExUpBuff, 3.75),
+            ComputeExGain(baseAndEquipExUp, skillExUpBuff, 1.5)
+        );
     }
 
     /// <summary>

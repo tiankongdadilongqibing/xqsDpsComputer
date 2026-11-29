@@ -60,7 +60,9 @@ public class Plugin : BasePlugin
             ClassInjector.RegisterTypeInIl2Cpp<OverlayUI>();
             var host = new GameObject("TskAnalyzerOverlayHost");
             UnityEngine.Object.DontDestroyOnLoad(host);
+            host.hideFlags = HideFlags.HideAndDontSave;
             host.AddComponent<OverlayUI>();
+            OverlayCore.Awake();
             LogSource.LogInfo($"[TskAnalyzer] v{BuildInfo.Version} loaded. Logs -> {logDir}");
             RuntimeLog.Write($"[INIT] v{BuildInfo.Version} loaded. Logs -> {logDir}");
         }

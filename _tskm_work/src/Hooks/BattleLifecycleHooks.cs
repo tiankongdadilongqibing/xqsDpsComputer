@@ -91,6 +91,26 @@ internal static class BattleLifecycleHooks
             Type.EmptyTypes,
             typeof(BattleLifecycleHooks),
             prefixName: nameof(OnManagerRematchStartPrefix));
+
+        HookBootstrap.TryPatch(
+            harmony, "TSKBattleMain.BattleUpdate",
+            typeof(TSKBattleMain), "BattleUpdate",
+            Type.EmptyTypes,
+            typeof(BattleLifecycleHooks),
+            postfixName: nameof(OnUiTickDriverPostfix));
+
+        HookBootstrap.TryPatch(
+            harmony, "TSKBattleTeam.Update",
+            typeof(TSKBattleTeam), "Update",
+            Type.EmptyTypes,
+            typeof(BattleLifecycleHooks),
+            postfixName: nameof(OnUiTickDriverPostfix));
+    }
+
+    private static void OnUiTickDriverPostfix()
+    {
+        try { Ui.OverlayCore.Update(); }
+        catch { }
     }
 
     private static void OnBattleInitializePostfix(TSKBattleMain __instance, BattleStartResultEntity __0)

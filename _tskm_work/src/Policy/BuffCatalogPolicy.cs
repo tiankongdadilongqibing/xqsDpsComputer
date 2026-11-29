@@ -147,9 +147,13 @@ public static class BuffCatalogPolicy
             929 => ("低RUSH Cut", CatDmgCut),
             933 => ("眩晕Cut", CatDmgCut),
 
-            // EX gauge economy
+            // EX gauge economy (plain integer values, e.g. 60 = +60 EX上昇)
             339 => ("EX上升+", CatExRate),
             370 => ("人数EX上升+", CatExRate),
+            30019 => ("非属EX上升+", CatExRate),
+            30044 => ("次数EX上升+", CatExRate),
+            30046 => ("固有EX上升+", CatExRate),
+            30053 => ("友方EX上升+", CatExRate),
             433 => ("EX上升-", CatExRate),
             330 => ("EX消耗-%", CatExCost),
             338 => ("EX消耗-固定", CatExCost),
@@ -190,6 +194,25 @@ public static class BuffCatalogPolicy
     public static double RawToPercent(int rawValue1) => rawValue1 / SkillValuePercentDivisor;
 
     /// <summary>
+    /// Sum active skill EX上昇 buffs (plain integer units; negative for ExRateDown 433).
+    /// Note: skill EX上昇 buff cap (300) is applied by DamageFormulaPolicy.ComputeExGain.
+    /// </summary>
+    public static double SummarizeExRateBuff(IReadOnlyList<BuffSnapshot> buffs)
+    {
+        if (buffs == null) return 0.0;
+        double total = 0.0;
+        for (int i = 0; i < buffs.Count; i++)
+        {
+            var b = buffs[i];
+            var (_, cat) = DescribeSkillType(b.SkillType);
+            if (cat != CatExRate) continue;
+            if (b.SkillType == 433) total -= b.Value1;
+            else total += b.Value1;
+        }
+        return total;
+    }
+
+    /// <summary>
     /// Standard percentage bonus for independent named F-bracket debuffs.
     /// Collapse uses level-based 10/20/30% (rawValue1 in 0.01% units when >0).
     /// </summary>
@@ -216,12 +239,12 @@ public static class BuffCatalogPolicy
     /// Aggregate uncapped buff totals (in percentage points, e.g. 300.0 = +300%) for a unit
     /// from its live SkillEffectList snapshot. Breaks the in-game UI +999% visual cap!
     /// </summary>
-    public static (double AtkPct, double CritRatePct, double CritDmgPct, double CtRedPct, double DmgTakenPct, double NamedDebuffPct, bool HasOverRush)
+    public static (double AtkPct, double CritRatePct, double CritDmgPct, double CtRedPct, double DmgTakenPct, double NamedDebuffPct, double AdvDmgPct, double StunDmgPct, bool HasOverRush)
         SummarizeUnitBuffs(IReadOnlyList<BuffSnapshot> buffs)
     {
-        double atk = 0, crt = 0, crtDmg = 0, ctRed = 0, dmgTaken = 0, namedDebuff = 0;
+        double atk = 0, crt = 0, crtDmg = 0, ctRed = 0, dmgTaken = 0, namedDebuff = 0, advDmg = 0, stunDmg = 0;
         bool overRush = false;
-        if (buffs == null) return (0, 0, 0, 0, 0, 0, false);
+        if (buffs == null) return (0, 0, 0, 0, 0, 0, 0, 0, false);
 
         var seenNamed = new HashSet<int>();
         for (int i = 0; i < buffs.Count; i++)
@@ -250,6 +273,12 @@ public static class BuffCatalogPolicy
                     if (b.SkillType == 304 || b.SkillType == 324 || b.SkillType == 344) dmgTaken -= pct;
                     else dmgTaken += pct;
                     break;
+                case CatAdvDmg:
+                    if (b.SkillType != 30006 && b.SkillType != 417) advDmg += pct;
+                    break;
+                case CatStunDmg:
+                    stunDmg += pct;
+                    break;
                 case CatNamedDebuff:
                     // Same named debuff refreshes duration and does NOT stack; distinct named debuffs add.
                     if (seenNamed.Add(b.SkillType))
@@ -257,6 +286,6 @@ public static class BuffCatalogPolicy
                     break;
             }
         }
-        return (atk, crt, crtDmg, ctRed, dmgTaken, namedDebuff, overRush);
+        return (atk, crt, crtDmg, ctRed, dmgTaken, namedDebuff, advDmg, stunDmg, overRush);
     }
 }

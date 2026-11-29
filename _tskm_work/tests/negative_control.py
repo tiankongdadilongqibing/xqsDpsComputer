@@ -105,6 +105,20 @@ MUTATIONS = [
         "case '\"': sb.Append('\"'); break;",
         "json.escape_quotes_backslashes_newlines",
     ),
+    (
+        "hud_wrap_rows",
+        os.path.join("Policy", "HudFormatPolicy.cs"),
+        "if (VisualWidth(r.Text) <= lim)",
+        "if (true)",
+        "hud.wrap_rows_preserves_all_text_and_indents",
+    ),
+    (
+        "predict_ex_charging_divisor",
+        os.path.join("Policy", "DamageFormulaPolicy.cs"),
+        "return (ComputeExGain(baseAndEquipExUp, skillExUpBuff, 3.0), 0);",
+        "return (ComputeExGain(baseAndEquipExUp, skillExUpBuff, 3.75), 0);",
+        "dmg.predict_next_hit_ex_gain_matches_live_log",
+    ),
 ]
 
 

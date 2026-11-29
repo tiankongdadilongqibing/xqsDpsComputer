@@ -281,6 +281,7 @@ internal static class GameStateReader
             int baseAtk = 0;
             int crit = 0;
             int weight = 30;
+            int baseExRate = 0;
             int minWt = 0;
             int maxWt = 0;
             int chargeWt = 0;
@@ -289,6 +290,8 @@ internal static class GameStateReader
             try { baseAtk = note.GetBaseAttack(); } catch { baseAtk = ud != null ? ud.Attack : 0; }
             try { crit = note.GetCritical(); } catch { crit = ud != null ? ud.Critical : 0; }
             try { weight = note.GetWeight(); } catch { weight = ud != null ? ud.Weight : 30; }
+            try { baseExRate = note.GetBaseExGaugeRate(); } catch { baseExRate = ud != null ? ud.ExGaugeRate : 0; }
+            if (baseExRate == 0 && ud != null && ud.ExGaugeRate > 0) baseExRate = ud.ExGaugeRate;
             try { minWt = note.GetMinWt(); } catch { minWt = ud != null ? ud.MinWt : 0; }
             try { maxWt = note.GetMaxWt(); } catch { maxWt = ud != null ? ud.MaxWt : 0; }
             try { chargeWt = note.GetChargeWt(); } catch { chargeWt = ud != null ? ud.ChargeWt : 0; }
@@ -309,6 +312,7 @@ internal static class GameStateReader
                 BattleAtk = battleAtk,
                 Critical = crit,
                 Weight = weight,
+                BaseExRate = baseExRate,
                 CtPos = note.GetNoteCount,
                 PrevCtPos = note.PrevNoteCount,
                 RawCtField = note.CT,

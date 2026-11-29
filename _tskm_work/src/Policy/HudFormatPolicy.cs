@@ -150,7 +150,7 @@ public static class HudFormatPolicy
 
         foreach (var u in ordered)
         {
-            var (atkPct, crtPct, crtDmgPct, ctRedPct, dmgTakenPct, namedPct, _) =
+            var (atkPct, crtPct, crtDmgPct, ctRedPct, dmgTakenPct, namedPct, _, _, _) =
                 BuffCatalogPolicy.SummarizeUnitBuffs(u.Buffs);
             string side = u.IsPlayer ? "我" : "敌";
             string flags = "";
@@ -161,6 +161,19 @@ public static class HudFormatPolicy
             else if (u.IsCharge) flags += "[CHG]";
             if (u.IsBoss) flags += "[BOSS]";
 
+            string exPredict = "";
+            if (u.IsPlayer)
+            {
+                double exBuff = BuffCatalogPolicy.SummarizeExRateBuff(u.Buffs);
+                bool charging = u.IsCharge || u.IsSuperCharge;
+                var (nextAtkEx, nextChgEx) = DamageFormulaPolicy.PredictNextHitExGain(u.BaseExRate, exBuff, charging);
+                exPredict = charging
+                    ? $" 下击EX:+{nextAtkEx}(蓄力)"
+                    : $" 下击EX:+{nextAtkEx}/蓄+{nextChgEx}";
+                if (Math.Abs(exBuff) > 0.5)
+                    exPredict += $"[升{u.BaseExRate}+{exBuff:0}]";
+            }
+
             string buffBrief = "";
             if (Math.Abs(atkPct) > 0.5) buffBrief += $" ATK+{atkPct:0}%";
             if (Math.Abs(ctRedPct) > 0.5) buffBrief += $" CT-{ctRedPct:0}%";
@@ -169,7 +182,7 @@ public static class HudFormatPolicy
             if (Math.Abs(namedPct) > 0.5) buffBrief += $" 异名+{namedPct:0}%";
 
             string line = $"{FormatCtPos(u.CtPos, u.IsStun, u.StunWt),-11} [{side}{u.SlotIndex + 1}] {Trunc(u.Name, 10),-10} " +
-                          $"ATK:{FormatNum(u.BattleAtk)} WT:{u.MinWt}-{u.MaxWt} W:{u.Weight}{flags}{buffBrief}";
+                          $"ATK:{FormatNum(u.BattleAtk)} WT:{u.MinWt}-{u.MaxWt} W:{u.Weight}{exPredict}{flags}{buffBrief}";
             rows.Add(new HudRow(line, u.IsPlayer ? HudRowTone.Ally : HudRowTone.Enemy));
         }
 
@@ -227,7 +240,7 @@ public static class HudFormatPolicy
         rows.Add(new HudRow("---- Buff/Debuff 精确剩余CT (突破 UI +999% 封顶) ----", HudRowTone.Dim));
         foreach (var u in snap.Units.Where(u => !u.IsDead && (showEnemies || u.IsPlayer)))
         {
-            var (atkPct, crtPct, crtDmgPct, ctRedPct, dmgTakenPct, namedPct, overRush) =
+            var (atkPct, crtPct, crtDmgPct, ctRedPct, dmgTakenPct, namedPct, _, _, overRush) =
                 BuffCatalogPolicy.SummarizeUnitBuffs(u.Buffs);
             string side = u.IsPlayer ? "我" : "敌";
             string header = $"[{side}{u.SlotIndex + 1}] {Trunc(u.Name, 10)} (Buff数:{u.Buffs.Count}) " +
@@ -238,7 +251,7 @@ public static class HudFormatPolicy
             var important = u.Buffs
                 .Where(b => b.RemainingCt > 0 || b.Value1 != 0)
                 .OrderBy(b => b.RemainingCt <= 0 ? 9999 : b.RemainingCt)
-                .Take(5);
+                .Take(8);
             foreach (var b in important)
             {
                 string rem = b.RemainingCt > 0 ? $"余{b.RemainingCt}CT" : "常驻";
@@ -250,6 +263,145 @@ public static class HudFormatPolicy
                 rows.Add(new HudRow($"   • {b.TypeName} ({valTxt}) [{rem}]", HudRowTone.Neutral));
             }
         }
+    }
+
+    /// <summary>
+    /// Estimate visual column width (CJK / fullwidth = 2 cols, ASCII = 1 col).
+    /// Pure helper used for dynamic background sizing and deterministic line wrapping.
+    /// </summary>
+    public static int VisualWidth(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        int cols = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            cols += CharCols(text[i]);
+        }
+        return cols;
+    }
+
+    public static int CharCols(char c)
+    {
+        // CJK, Kana, Fullwidth symbols take ~2 ASCII columns
+        if (c >= 0x1100 && (
+            (c <= 0x115F) ||
+            (c >= 0x2E80 && c <= 0xA4CF) ||
+            (c >= 0xAC00 && c <= 0xD7A3) ||
+            (c >= 0xF900 && c <= 0xFAFF) ||
+            (c >= 0xFE10 && c <= 0xFE6F) ||
+            (c >= 0xFF00 && c <= 0xFF60) ||
+            (c >= 0xFFE0 && c <= 0xFFE6)))
+            return 2;
+        return 1;
+    }
+
+    /// <summary>
+    /// Compute dynamic panel pixel width so the background expands to fit row text
+    /// while staying clamped within [minWidth, maxWidth].
+    /// </summary>
+    public static float ComputePanelWidthPx(
+        IReadOnlyList<HudRow> rows,
+        float minWidth,
+        float maxWidth,
+        float pxPerCol = 7.4f,
+        float pad = 8f)
+    {
+        if (maxWidth < minWidth) maxWidth = minWidth;
+        int maxCols = 0;
+        if (rows != null)
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                int w = VisualWidth(rows[i].Text);
+                if (w > maxCols) maxCols = w;
+            }
+        }
+        float desired = maxCols * pxPerCol + pad * 2f + 16f;
+        if (desired < minWidth) return minWidth;
+        if (desired > maxWidth) return maxWidth;
+        return (float)Math.Ceiling(desired);
+    }
+
+    /// <summary>
+    /// Wrap any row whose visual width exceeds maxCols into multiple continuation rows,
+    /// preferring space / separator breaks so no buff text is ever lost off-screen.
+    /// </summary>
+    public static List<HudRow> WrapRows(IReadOnlyList<HudRow> rows, int maxCols)
+    {
+        var output = new List<HudRow>(rows != null ? rows.Count + 8 : 0);
+        if (rows == null) return output;
+        int lim = Math.Max(20, maxCols);
+
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var r = rows[i];
+            if (VisualWidth(r.Text) <= lim)
+            {
+                output.Add(r);
+                continue;
+            }
+
+            string indent = r.Text.StartsWith("   ") ? "     " : "  ";
+            var wrapped = WrapLine(r.Text, lim, indent);
+            for (int j = 0; j < wrapped.Count; j++)
+            {
+                output.Add(new HudRow(wrapped[j], r.Tone));
+            }
+        }
+        return output;
+    }
+
+    public static List<string> WrapLine(string text, int maxCols, string continuationIndent = "  ")
+    {
+        var lines = new List<string>();
+        if (string.IsNullOrEmpty(text))
+        {
+            lines.Add("");
+            return lines;
+        }
+        int lim = Math.Max(16, maxCols);
+        int indentCols = VisualWidth(continuationIndent);
+        int pos = 0;
+        bool first = true;
+
+        while (pos < text.Length)
+        {
+            int budget = first ? lim : Math.Max(10, lim - indentCols);
+            int cols = 0;
+            int idx = pos;
+            int lastBreak = -1;
+
+            while (idx < text.Length)
+            {
+                char ch = text[idx];
+                int cw = CharCols(ch);
+                if (cols + cw > budget) break;
+                cols += cw;
+                if (ch == ' ' || ch == '|' || ch == '·' || ch == ',' || ch == '、')
+                {
+                    lastBreak = idx + 1;
+                }
+                idx++;
+            }
+
+            if (idx >= text.Length)
+            {
+                string tail = text.Substring(pos).TrimEnd();
+                lines.Add(first ? tail : continuationIndent + tail.TrimStart());
+                break;
+            }
+
+            // Use clean break point if it preserves at least half the line width
+            int split = (lastBreak > pos && (lastBreak - pos) >= (idx - pos) / 2) ? lastBreak : idx;
+            if (split <= pos) split = Math.Min(text.Length, pos + 1);
+
+            string chunk = text.Substring(pos, split - pos).TrimEnd();
+            lines.Add(first ? chunk : continuationIndent + chunk.TrimStart());
+            pos = split;
+            while (pos < text.Length && text[pos] == ' ') pos++;
+            first = false;
+        }
+        return lines;
     }
 
     private static void BuildSummaryView(

@@ -14,11 +14,15 @@ public static class OverlayCore
 {
     private static bool _useImGui;
     private static bool _disabled;
+    private static bool _awoke;
+    private static int _lastFrame = -1;
     private static float _lastPollTime;
     private static float _lastErrorLog;
 
     public static void Awake()
     {
+        if (_awoke) return;
+        _awoke = true;
         string mode = (Plugin.CfgOverlayMode?.Value ?? "ugui").Trim().ToLowerInvariant();
         _disabled = mode == "none";
         _useImGui = mode == "imgui";
@@ -35,8 +39,13 @@ public static class OverlayCore
     public static void Update()
     {
         if (_disabled) return;
+        if (!_awoke) Awake();
         try
         {
+            int frame = Time.frameCount;
+            if (frame == _lastFrame) return;
+            _lastFrame = frame;
+
             PollLiveBattleState();
             if (!_useImGui)
             {

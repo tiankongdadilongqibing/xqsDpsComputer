@@ -32,6 +32,7 @@ public sealed class UnitSnapshot
     public int BattleAtk;
     public int Critical;
     public int Weight;
+    public int BaseExRate;
     public int CtPos;
     public int PrevCtPos;
     public int RawCtField;

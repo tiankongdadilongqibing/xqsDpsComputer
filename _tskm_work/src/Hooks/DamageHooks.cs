@@ -78,7 +78,7 @@ internal static class DamageHooks
             postfixName: nameof(OnAfterRumbleDamagePostfix));
     }
 
-    private static PreDamageSnapshot CaptureBefore(TSKBattleNote defender, TSKBattleNote attacker)
+    private static PreDamageSnapshot CaptureBefore(TSKBattleNote defender, TSKBattleNote attacker, bool isUnison = false)
     {
         var snap = new PreDamageSnapshot();
         try
@@ -93,7 +93,7 @@ internal static class DamageHooks
                     snap.TargetBarrierBefore = defTeam.BarrierHP;
                 }
                 var defBuffs = GameStateReader.ReadBuffs(defender);
-                var (_, _, _, _, dmgTakenPct, namedPct, _) = BuffCatalogPolicy.SummarizeUnitBuffs(defBuffs);
+                var (_, _, _, _, dmgTakenPct, namedPct, _, _, _) = BuffCatalogPolicy.SummarizeUnitBuffs(defBuffs);
                 snap.TargetDmgTakenPct = dmgTakenPct;
                 snap.TargetNamedDebuffPct = namedPct;
             }
@@ -107,9 +107,47 @@ internal static class DamageHooks
                     snap.RushBefore = atkTeam.RushCount;
                 }
                 var atkBuffs = GameStateReader.ReadBuffs(attacker);
-                var (_, _, crtDmgPct, _, _, _, hasOverRush) = BuffCatalogPolicy.SummarizeUnitBuffs(atkBuffs);
+                var (_, _, crtDmgPct, _, _, _, advDmgPct, stunDmgPct, hasOverRush) = BuffCatalogPolicy.SummarizeUnitBuffs(atkBuffs);
                 snap.AttackerCritDmgPct = crtDmgPct;
+                snap.AttackerAdvDmgPct = advDmgPct;
+                snap.AttackerStunDmgPct = stunDmgPct;
                 snap.OverRushCap = hasOverRush ? DamageFormulaPolicy.OverRushCap : DamageFormulaPolicy.StandardRushCap;
+
+                // Unison Attack effective ATK = sum(participant BattleATK) * PartySizeMod / aliveEnemyCount
+                if (isUnison)
+                {
+                    try
+                    {
+                        var main = GameStateReader.CurrentBattleMain;
+                        if (GameRef.IsAlive(main) && GameRef.IsAlive(main.battleAttack))
+                        {
+                            var uList = main.battleAttack.attackerUnisonList;
+                            if (uList == null || uList.Count < 2) uList = main.battleAttack.attackerList;
+                            if (uList != null && uList.Count >= 2)
+                            {
+                                long sumAtk = 0;
+                                for (int i = 0; i < uList.Count; i++)
+                                {
+                                    var n = uList[i];
+                                    if (GameRef.IsAlive(n)) sumAtk += n.GetAttack(false);
+                                }
+                                int aliveEnemies = 0;
+                                if (GameRef.IsAlive(defender) && GameRef.IsAlive(defender.Team) && defender.Team.NoteList != null)
+                                {
+                                    for (int i = 0; i < defender.Team.NoteList.Count; i++)
+                                    {
+                                        var en = defender.Team.NoteList[i];
+                                        if (GameRef.IsAlive(en) && !en.isDead) aliveEnemies++;
+                                    }
+                                }
+                                if (aliveEnemies <= 0) aliveEnemies = 1;
+                                double mod = DamageFormulaPolicy.UnisonPartySizeMultiplier(uList.Count);
+                                snap.AttackerBattleAtk = (int)Math.Round((sumAtk * mod) / aliveEnemies);
+                            }
+                        }
+                    }
+                    catch { }
+                }
             }
 
             try
@@ -273,7 +311,7 @@ internal static class DamageHooks
     // SetUnisonDamageValue(long value, AbilityCompatibility compatibility, long rate, TSKBattleNote attacker)
     private static void OnBeforeUnisonDamagePrefix(TSKBattleNote __instance, TSKBattleNote __3)
     {
-        try { AttackSnapshotBuffer.Push(CaptureBefore(__instance, __3)); }
+        try { AttackSnapshotBuffer.Push(CaptureBefore(__instance, __3, isUnison: true)); }
         catch (Exception ex) { Output.RuntimeLog.Warn("UnisonDmgPre", ex.Message); }
     }
 
