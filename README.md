@@ -3,7 +3,7 @@
 基于 `D:\dmmplayer\rlyehshoujotaix_cl`（`DpsMeter` / `jiaxinDPScomputer`）工程架构移植，面向 **DMM GAME PLAYER Windows 64-bit Unity IL2CPP (`2021.3.25f1`)** 客户端的**纯只读观测（Read-Only Observer）**双段工具链：
 
 1. **进程内 BepInEx 6 (IL2CPP) 插件 (`TskAnalyzer.dll`)**：
-   - 启动期动态反射探测 + 单 Hook 降级隔离（17 个经 `Twinkle_StarKnightsX` 实机元数据验证的只读 Hook）。
+   - 启动期动态反射探测 + 单 Hook 降级隔离（23 个经 `Twinkle_StarKnightsX` 实机元数据验证的只读 Hook）。
    - 游戏内零点击遮挡（`CanvasGroup.blocksRaycasts=false`）对象池 uGUI 实时 HUD，支持 **F5 CT 轨道 / F6 乘区伤害 / F7 Buff 精确倒计时（突破 UI `+999%` 封顶）/ F8 战况与 HP 残差对账**，按住 **Shift** 瞬时隐藏。
    - 后台无锁增量落盘 `.jsonl`（`BepInEx/plugins/TskAnalyzer/logs/B-*.jsonl`），中途点击「リトライ（重开）」或异常退出也不丢失前段排轴数据。
 2. **进程外离线模拟器与最优策略求解器 (`tsk_replay.py` + `_tskm_work/sim-solver/`)**：
@@ -68,10 +68,23 @@ python _tskm_work/tests/negative_control.py
 # 4. 运行 Python 模拟器与 Beam Search 求解器测试
 python -m unittest discover -s _tskm_work/sim-solver -p "test_*.py"
 
-# 5. 游戏版本更新后检查 22 个 Hook 符号签名是否变动（含 --selftest 负面自检）
+# 5. 游戏版本更新后检查 23 个 Hook 符号签名是否变动（含 --selftest 负面自检；换机可设 $env:TSK_METASCAN_EXE 或 --metascan-exe）
 python _tskm_work/tools/symbol_diff.py
 python _tskm_work/tools/symbol_diff.py --selftest
 
 # 6. 关闭游戏后安全部署 DLL（自动备份旧版 + SHA256 校验）
-python _tskm_work/tools/deploy.py --tag v0.1.4
+python _tskm_work/tools/deploy.py --tag v0.2.2
 ```
+
+---
+
+## 3. 设计说明与有意偏离（Architectural Notes）
+
+为避免后续维护误解，以下两项是有意偏离早期草案并已固化进代码的工程决策：
+
+1. **网络抓包去重采用分级窗口（`battle/start` 等战斗接口 `300ms` 突发折叠窗）**：
+   - 早期草案统一去重窗口在快速点击「リトライ（重开）」时会误吞新一局的 `battle/start` 响应。
+   - 现由 `Policy/NetworkDedupPolicy.cs` 改为分级窗口：战斗生命周期接口（`battle/start` / `battle/finish` 等）使用 **`300ms`** 突发折叠窗（既过滤 IL2CPP 同帧重复回调，又不误丢快速重开）；其余账号/阵容同步接口使用 **`1500ms`** 窗口。
+2. **WP-1 技能数据源采用「Server-SSOT + Schema 覆写」替代第三方 Wiki 爬虫**：
+   - 放弃依赖 HTML 结构易变的第三方 Wiki 爬虫，改为直接以服务端在 `battle/start` 与 `global_api_sync.jsonl` 下发的原始技能词条为唯一事实来源（**Server-SSOT**），配合 `_tskm_work/schemas/skill_overrides.schema.json` + `_tskm_work/skills/overrides.json` 处理极少数非标准多段/特殊目标覆写。
+   - 换队伍、实装新角色或特殊形态时零爬虫维护即可自动解析。

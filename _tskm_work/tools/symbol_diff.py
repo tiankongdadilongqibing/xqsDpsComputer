@@ -13,7 +13,10 @@ import sys
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MANIFEST = os.path.join(SCRIPT_DIR, "hooks-manifest.json")
-METASCAN_EXE = r"D:\dmmplayer\dev\metascan\bin\Release\net6.0\metascan.exe"
+DEFAULT_METASCAN_EXE = os.environ.get(
+    "TSK_METASCAN_EXE",
+    r"D:\dmmplayer\dev\metascan\bin\Release\net6.0\metascan.exe",
+)
 
 
 def normalize_type(t: str) -> str:
@@ -24,11 +27,27 @@ def normalize_type(t: str) -> str:
     )
 
 
-def inspect_dll_type(dll_path: str, type_name: str) -> list[str]:
-    if not os.path.exists(METASCAN_EXE):
-        raise FileNotFoundError(f"metascan.exe not found at {METASCAN_EXE}")
+def resolve_metascan_exe(cli_path: str = "") -> str:
+    candidates = [
+        cli_path,
+        os.environ.get("TSK_METASCAN_EXE", ""),
+        os.path.join(SCRIPT_DIR, "metascan.exe"),
+        DEFAULT_METASCAN_EXE,
+    ]
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    return cli_path or DEFAULT_METASCAN_EXE
+
+
+def inspect_dll_type(dll_path: str, type_name: str, metascan_exe: str = "") -> list[str]:
+    exe = resolve_metascan_exe(metascan_exe)
+    if not os.path.exists(exe):
+        raise FileNotFoundError(
+            f"metascan.exe not found at {exe}; set TSK_METASCAN_EXE, pass --metascan-exe, or use --dump"
+        )
     p = subprocess.run(
-        [METASCAN_EXE, dll_path, "type", type_name],
+        [exe, dll_path, "type", type_name],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -103,7 +122,13 @@ def method_matches(lines: list[str], method: str, params: list[str]) -> bool:
     return False
 
 
-def verify_manifest(manifest: dict, dll_path: str, dump_map: dict[str, list[str]] | None, verbose: bool = True) -> tuple[int, int]:
+def verify_manifest(
+    manifest: dict,
+    dll_path: str,
+    dump_map: dict[str, list[str]] | None,
+    verbose: bool = True,
+    metascan_exe: str = "",
+) -> tuple[int, int]:
     ok = 0
     missing = 0
     cache: dict[str, list[str]] = {}
@@ -118,7 +143,7 @@ def verify_manifest(manifest: dict, dll_path: str, dump_map: dict[str, list[str]
             lines = dump_map.get(tname, [])
         else:
             if tname not in cache:
-                cache[tname] = inspect_dll_type(dll_path, tname)
+                cache[tname] = inspect_dll_type(dll_path, tname, metascan_exe=metascan_exe)
             lines = cache[tname]
 
         if method_matches(lines, mname, params):
@@ -137,6 +162,11 @@ def main() -> int:
     ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
     ap.add_argument("--dll", default="", help="Path to Assembly-CSharp.dll (interop)")
     ap.add_argument("--dump", default="", help="Path to TskDumper text dump")
+    ap.add_argument(
+        "--metascan-exe",
+        default="",
+        help="Path to metascan.exe (overrides TSK_METASCAN_EXE env var)",
+    )
     ap.add_argument("--selftest", action="store_true", help="Tamper one manifest param type in memory and assert failure")
     args = ap.parse_args()
 
@@ -163,7 +193,9 @@ def main() -> int:
         print("[ERR] specify --dll <Assembly-CSharp.dll> or --dump <tsk_assembly_csharp.txt>")
         return 2
 
-    ok, missing = verify_manifest(manifest, dll_path, dump_map, verbose=not args.selftest)
+    ok, missing = verify_manifest(
+        manifest, dll_path, dump_map, verbose=not args.selftest, metascan_exe=args.metascan_exe
+    )
     if args.selftest:
         if missing != 0 or ok == 0:
             print(f"[FAIL] selftest baseline failed: ok={ok} missing={missing}")
@@ -174,7 +206,9 @@ def main() -> int:
             print("[FAIL] selftest: no hook with params found in manifest")
             return 1
         target_hook["params"][0] = "System.TamperedType"
-        ok2, missing2 = verify_manifest(tampered, dll_path, dump_map, verbose=False)
+        ok2, missing2 = verify_manifest(
+            tampered, dll_path, dump_map, verbose=False, metascan_exe=args.metascan_exe
+        )
         if missing2 < 1:
             print(f"[FAIL] selftest: tampered param type was NOT detected (ok={ok2} missing={missing2})")
             return 1
