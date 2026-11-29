@@ -1,0 +1,127 @@
+{
+  "game": "Twinkle_StarKnightsX",
+  "unity_version": "2021.3.25f1",
+  "metadata_version": 29,
+  "hooks": [
+    {
+      "label": "TSKBattleMain.Initialize",
+      "type": "TSKBattleMain",
+      "method": "Initialize",
+      "params": ["TKS.Network.Domain.BattleStartResultEntity"]
+    },
+    {
+      "label": "TSKBattleMain.WaveInitialize",
+      "type": "TSKBattleMain",
+      "method": "WaveInitialize",
+      "params": ["System.Int32", "System.Boolean"]
+    },
+    {
+      "label": "TSKBattleMain.ReStartObjects",
+      "type": "TSKBattleMain",
+      "method": "ReStartObjects",
+      "params": []
+    },
+    {
+      "label": "TSKBattleMain.QTEResutl",
+      "type": "TSKBattleMain",
+      "method": "QTEResutl",
+      "params": ["TSKBattleQTE+Timing"]
+    },
+    {
+      "label": "TSKBattleMain.Move",
+      "type": "TSKBattleMain",
+      "method": "Move",
+      "params": []
+    },
+    {
+      "label": "TSKBattleMain.ActionEnd",
+      "type": "TSKBattleMain",
+      "method": "ActionEnd",
+      "params": []
+    },
+    {
+      "label": "TSKBattleMain.End",
+      "type": "TSKBattleMain",
+      "method": "End",
+      "params": []
+    },
+    {
+      "label": "TSKBattleMain.SetResultData",
+      "type": "TSKBattleMain",
+      "method": "SetResultData",
+      "params": []
+    },
+    {
+      "label": "TSKBattleManager.InitializeResult",
+      "type": "TSKBattleManager",
+      "method": "InitializeResult",
+      "params": []
+    },
+    {
+      "label": "TSKBattleManager.RematchStart",
+      "type": "TSKBattleManager",
+      "method": "RematchStart",
+      "params": []
+    },
+    {
+      "label": "TSKBattleNote.SetDamageValue",
+      "type": "TSKBattleNote",
+      "method": "SetDamageValue",
+      "params": ["System.Int64", "TSKBattleUtility+AbilityCompatibility", "System.Int64", "System.Boolean", "TSKBattleNote", "System.Boolean"]
+    },
+    {
+      "label": "TSKBattleNote.SetSkillDamageValue",
+      "type": "TSKBattleNote",
+      "method": "SetSkillDamageValue",
+      "params": ["System.Int64", "System.Int32", "System.Int64", "TSKBattleNote", "System.Boolean", "System.Boolean", "TSKBattleUtility+AbilityCompatibility", "System.Boolean", "System.Int32", "System.Boolean"]
+    },
+    {
+      "label": "TSKBattleNote.SetUnisonDamageValue",
+      "type": "TSKBattleNote",
+      "method": "SetUnisonDamageValue",
+      "params": ["System.Int64", "TSKBattleUtility+AbilityCompatibility", "System.Int64", "TSKBattleNote"]
+    },
+    {
+      "label": "TSKBattleNote.SetRumbleDamageStatus",
+      "type": "TSKBattleNote",
+      "method": "SetRumbleDamageStatus",
+      "params": ["System.Int64", "System.Int64"]
+    },
+    {
+      "label": "TSKBattleMain.SelectCommandAction",
+      "type": "TSKBattleMain",
+      "method": "SelectCommandAction",
+      "params": ["TSKBattleCommandSelect+CommandKind", "System.Int32", "System.Int32"]
+    },
+    {
+      "label": "TSKBattleAttack.UseExSkill",
+      "type": "TSKBattleAttack",
+      "method": "UseExSkill",
+      "params": ["System.Int32"]
+    },
+    {
+      "label": "TSKBattleSkillManager.SetSkillEffect",
+      "type": "TSKBattleSkillManager",
+      "method": "SetSkillEffect",
+      "params": ["TKS.Network.Domain.BattleStartSkillDatumEntity", "System.Int32", "System.Int32", "System.Int32", "System.Collections.Generic.List`1<TSKBattleNote>", "System.Collections.Generic.List`1<TSKBattleNote>", "System.Int32", "TSKBattleAttack"]
+    },
+    {
+      "label": "TSKBattleNote.DeployNote",
+      "type": "TSKBattleNote",
+      "method": "DeployNote",
+      "params": ["System.Int32"]
+    },
+    {
+      "label": "TSKBattleSisterUnit.ExecuteActiveSkill",
+      "type": "TSKBattleSisterUnit",
+      "method": "ExecuteActiveSkill",
+      "params": ["System.Int32", "System.Int32", "System.Collections.Generic.List`1<TSKBattleNote>", "System.Collections.Generic.List`1<TSKBattleNote>", "System.Int32", "TSKBattleAttack", "System.Boolean"]
+    },
+    {
+      "label": "TKS.Network.HttpClient.FormatData",
+      "type": "TKS.Network.HttpClient",
+      "method": "FormatData",
+      "params": ["TKS.Network.Domain.ApiName", "System.String", "System.String"]
+    }
+  ]
+}

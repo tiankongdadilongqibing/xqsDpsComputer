@@ -1,0 +1,665 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using TskAnalyzer;
+using TskAnalyzer.Model;
+using TskAnalyzer.Output;
+using TskAnalyzer.Policy;
+using TskAnalyzer.Runtime;
+
+namespace BehaviorTests;
+
+internal static class Program
+{
+    private const int ExpectedCases = 47;
+
+    private static int _passed;
+    private static int _failed;
+    private static readonly List<string> Failures = new List<string>();
+    private static bool _quiet;
+
+    private static int Main(string[] args)
+    {
+        _quiet = args.Any(a => a == "--quiet" || a == "-q");
+
+        RunCtTimelineTests();
+        RunDamageFormulaTests();
+        RunBuffCatalogTests();
+        RunReconcileTests();
+        RunJsonlTests();
+        RunSessionAndHudTests();
+
+        int total = _passed + _failed;
+        if (total != ExpectedCases)
+        {
+            _failed++;
+            Failures.Add($"expected_case_count: expected {ExpectedCases} got {total}");
+        }
+
+        if (_failed > 0)
+        {
+            foreach (var f in Failures) Console.WriteLine("FAIL: " + f);
+            Console.WriteLine($"RESULT: FAIL passed={_passed} failed={_failed} total={total}");
+            return 1;
+        }
+
+        Console.WriteLine($"RESULT: PASS cases={_passed}/{ExpectedCases}");
+        return 0;
+    }
+
+    private static void Case(string name, Action body)
+    {
+        try
+        {
+            body();
+            _passed++;
+            if (!_quiet) Console.WriteLine("PASS: " + name);
+        }
+        catch (Exception ex)
+        {
+            _failed++;
+            Failures.Add($"{name}: {ex.Message}");
+        }
+    }
+
+    private static void Eq<T>(T expected, T actual, string msg = "")
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+            throw new Exception($"{msg} expected={expected} actual={actual}");
+    }
+
+    private static void Near(double expected, double actual, double tol, string msg = "")
+    {
+        if (Math.Abs(expected - actual) > tol)
+            throw new Exception($"{msg} expected={expected} actual={actual} tol={tol}");
+    }
+
+    private static void True(bool cond, string msg = "")
+    {
+        if (!cond) throw new Exception("assertion false: " + msg);
+    }
+
+    private static void RunCtTimelineTests()
+    {
+        Case("ct.return_floor_5", () =>
+        {
+            Eq(5, CtTimelinePolicy.ComputeReturnCt(12, 80.0), "80% reduction must floor at 5 CT");
+            Eq(5, CtTimelinePolicy.ComputeReturnCt(6, 50.0));
+        });
+
+        Case("ct.return_floor_rounding", () =>
+        {
+            // floor(15 * (100 - 25) / 100) = floor(11.25) = 11
+            Eq(11, CtTimelinePolicy.ComputeReturnCt(15, 25.0));
+            // floor(17 * 0.7) = floor(11.9) = 11
+            Eq(11, CtTimelinePolicy.ComputeReturnCt(17, 30.0));
+        });
+
+        Case("ct.pull_forward_min_1", () =>
+        {
+            Eq(1, CtTimelinePolicy.ApplyPullForward(5, 10, isStunned: false), "cannot pull to 0 CT");
+            Eq(1, CtTimelinePolicy.ApplyPullForward(1, 5, isStunned: false));
+            Eq(3, CtTimelinePolicy.ApplyPullForward(10, 7, isStunned: false));
+        });
+
+        Case("ct.pull_forward_stunned_immune", () =>
+        {
+            Eq(15, CtTimelinePolicy.ApplyPullForward(15, 8, isStunned: true));
+        });
+
+        Case("ct.clamp_0_to_30", () =>
+        {
+            Eq(0, CtTimelinePolicy.ClampTrackCt(-5));
+            Eq(30, CtTimelinePolicy.ClampTrackCt(45));
+            Eq(30, CtTimelinePolicy.ApplyForcedPushBack(25, 10));
+        });
+
+        Case("ct.rocket_start_advances", () =>
+        {
+            Eq(10, CtTimelinePolicy.RocketStartAdvance(3)); // PERFECT
+            Eq(6, CtTimelinePolicy.RocketStartAdvance(2));  // GOOD
+            Eq(3, CtTimelinePolicy.RocketStartAdvance(1));  // OK
+            Eq("PERFECT", CtTimelinePolicy.RocketStartLabel(3));
+        });
+
+        Case("ct.charge_retreat_solo_vs_unison", () =>
+        {
+            Eq(12, CtTimelinePolicy.DefaultChargeCtForRole("SPD"));
+            Eq(7, CtTimelinePolicy.DefaultChargeCtForRole("DEF"));
+            // Unison avg of [12, 10, 7] = floor(29/3) = 9
+            Eq(9, CtTimelinePolicy.ComputeChargeRetreatCt(new[] { 12, 10, 7 }, 0.0));
+            // Unison charge floor = 1 CT even with 100% reduction
+            Eq(1, CtTimelinePolicy.ComputeChargeRetreatCt(new[] { 10, 8 }, 100.0));
+            // Solo charge floor = 0 CT with 100% reduction
+            Eq(0, CtTimelinePolicy.ComputeChargeRetreatCt(new[] { 10 }, 100.0));
+        });
+
+        Case("ct.knockback_floor_and_elem", () =>
+        {
+            // Normal attack (5), neutral, weight 30 -> floor(5*30/30) = 5
+            Eq(5, CtTimelinePolicy.ComputeKnockback(5, 0, 30, 0.0));
+            // Advantage (+2) -> floor(7*30/30) = 7
+            Eq(7, CtTimelinePolicy.ComputeKnockback(5, 1, 30, 0.0));
+            // Disadvantage (-2) -> floor(3*30/30) = 3
+            Eq(3, CtTimelinePolicy.ComputeKnockback(5, 2, 30, 0.0));
+            // DEF weight 80 -> floor(7*30/80) = floor(2.625) = 2
+            Eq(2, CtTimelinePolicy.ComputeKnockback(5, 1, CtTimelinePolicy.DefRoleWeight, 0.0));
+        });
+
+        Case("ct.knockback_charging_double", () =>
+        {
+            Eq(10, CtTimelinePolicy.ComputeKnockback(5, 0, 30, 0.0, targetIsCharging: true));
+        });
+
+        Case("ct.unison_knockback_enemy_count_mod", () =>
+        {
+            // 5 unison, advantage (+2), weight 30 -> single=7; 5 enemies mod=0.2 -> ceil(1.4)=2
+            Eq(2, CtTimelinePolicy.ComputeUnisonKnockback(5, 1, 30, 0.0, 5));
+            // 2 enemies mod=0.7 -> ceil(4.9)=5
+            Eq(5, CtTimelinePolicy.ComputeUnisonKnockback(5, 1, 30, 0.0, 2));
+        });
+
+        Case("ct.stun_duration_decay", () =>
+        {
+            Eq(25, CtTimelinePolicy.ComputeStunDurationCt(false, 0));
+            Eq(20, CtTimelinePolicy.ComputeStunDurationCt(false, 1));
+            Eq(15, CtTimelinePolicy.ComputeStunDurationCt(false, 2));
+            Eq(15, CtTimelinePolicy.ComputeStunDurationCt(false, 5));
+            Eq(20, CtTimelinePolicy.ComputeStunDurationCt(true, 0));
+            Eq(16, CtTimelinePolicy.ComputeStunDurationCt(true, 1));
+            Eq(12, CtTimelinePolicy.ComputeStunDurationCt(true, 2));
+            Eq(12, CtTimelinePolicy.ComputeStunDurationCt(true, 9));
+        });
+    }
+
+    private static void RunDamageFormulaTests()
+    {
+        Case("dmg.pre_sortie_atk_weapon_match_ceil", () =>
+        {
+            // Weapon 333 * 1.5 = 499.5 -> ceil = 500
+            int atk = DamageFormulaPolicy.ComputePreSortieAtk(
+                rawBaseAtkA1: 1000,
+                lovePercent: 10.0,
+                abilityAtkPercent: 5.5, // ceil(55) = 55
+                enchantAndSuperPercent: 0.0,
+                sisterBaseAtkPercent: 0.0,
+                weaponAtk: 333,
+                weaponMatchesAttackKind: true,
+                otherEquipAtk: 100);
+            Eq(1000 + 100 + 55 + 500 + 100, atk);
+        });
+
+        Case("dmg.battle_atk_ceil_charge_flat", () =>
+        {
+            // 1001 * (1 + (20 + 50)/100) = 1701.7 -> ceil = 1702, + 50 flat = 1752
+            Eq(1752, DamageFormulaPolicy.ComputeBattleAtk(1001, 20.0, isCharging: true, flatAtkBonus: 50));
+        });
+
+        Case("dmg.rush_standard_101", () =>
+        {
+            Near(1.0, DamageFormulaPolicy.ComputeRushMultiplier(0), 1e-9);
+            Near(1.0, DamageFormulaPolicy.ComputeRushMultiplier(1), 1e-9);
+            // Rush 2: +1% -> 1.01
+            Near(1.01, DamageFormulaPolicy.ComputeRushMultiplier(2), 1e-9);
+            // Rush 10: 2..9 (+8%) + 10 (+2%) = +10% -> 1.10
+            Near(1.10, DamageFormulaPolicy.ComputeRushMultiplier(10), 1e-9);
+            // Rush 101: +570% -> 6.70x
+            Near(6.70, DamageFormulaPolicy.ComputeRushMultiplier(101, 101), 1e-6);
+            // Capped at 101 without OverRush
+            Near(6.70, DamageFormulaPolicy.ComputeRushMultiplier(250, 101), 1e-6);
+        });
+
+        Case("dmg.over_rush_300", () =>
+        {
+            Near(8.04, DamageFormulaPolicy.ComputeRushMultiplier(300, 300), 1e-6);
+            Near(8.04, DamageFormulaPolicy.ComputeRushMultiplier(400, 300), 1e-6);
+        });
+
+        Case("dmg.brackets_a_to_i_product", () =>
+        {
+            var b = DamageFormulaPolicy.BuildBrackets(
+                skillBasePercent: 400,
+                accessoryExBonusPercent: 50,  // A = 4.5
+                isCritical: true,
+                critDamageBuffPercent: 50,    // B = 2.0
+                compatibility: 1,
+                advantageDamageBuffPercent: 0,// C = 1.5
+                targetIsStunned: true,
+                stunDamageBuffPercent: 0,     // D = 2.0
+                dmgTakenUpPercent: 60,
+                dmgTakenDownPercent: 10,      // E = 1.5
+                namedDebuffPercentSum: 70,    // F = 1.7 (Target 50 + Stigmata 20)
+                rushCount: 101,
+                rushCap: 101,                 // G = 6.7
+                extraRushPercent: 0,
+                eventBoostPercent: 0,         // H = 1.0
+                damageCutPercent: 0);         // I = 1.0
+            Near(4.5 * 2.0 * 1.5 * 2.0 * 1.5 * 1.7 * 6.7, b.Product(), 1e-4);
+            long dmg = DamageFormulaPolicy.ComputeDamage(10000, b, roll: 1.0);
+            Eq((long)Math.Floor(10000 * b.Product() + 1e-9), dmg);
+        });
+
+        Case("dmg.cut_100_forces_1", () =>
+        {
+            var b = DamageFormulaPolicy.BuildBrackets(
+                500, 0, true, 0, 1, 0, true, 0, 200, 0, 50, 101, 101, 0, 0, damageCutPercent: 100);
+            Eq(1L, DamageFormulaPolicy.ComputeDamage(50000, b, 1.0));
+        });
+
+        Case("dmg.rumble_ignores_cut", () =>
+        {
+            var b = DamageFormulaPolicy.BuildBrackets(
+                100, 0, false, 0, 0, 0, false, 0, 0, 0, 0, 1, 101, 0, 0, damageCutPercent: 100, ignoreDamageCut: true);
+            Eq(10000L, DamageFormulaPolicy.ComputeDamage(10000, b, 1.0));
+        });
+
+        Case("dmg.unison_and_rumble_party_mods", () =>
+        {
+            Near(1.1, DamageFormulaPolicy.UnisonPartySizeMultiplier(2), 1e-9);
+            Near(1.5, DamageFormulaPolicy.UnisonPartySizeMultiplier(5), 1e-9);
+            Near(2.0, DamageFormulaPolicy.RumblePartySizeMultiplier(1), 1e-9);
+            Near(2.6, DamageFormulaPolicy.RumblePartySizeMultiplier(4), 1e-9);
+            Eq(200, DamageFormulaPolicy.ComputeUnisonExGain(5));
+        });
+
+        Case("dmg.ex_gain_with_300_skill_buff_cap", () =>
+        {
+            // Normal divisor=3.75: base=50, skill=500 -> capped skill=300 => (100+350)/3.75 = 120
+            Eq(120, DamageFormulaPolicy.ComputeExGain(50, 500, 3.75));
+            // Charge divisor=1.5: base=0, skill=0 => ceil(100/1.5) = 67
+            Eq(67, DamageFormulaPolicy.ComputeExGain(0, 0, 1.5));
+        });
+
+        Case("dmg.total_war_score_formula", () =>
+        {
+            // 4^10 = 1,048,576 -> log4 = 10 -> MaxDamageScore = 200,000; OverkillScore = 100,000
+            Near(200000.0, DamageFormulaPolicy.ComputeTotalWarMaxDamageScore(1_048_576), 1e-6);
+            Near(100000.0, DamageFormulaPolicy.ComputeTotalWarOverkillScore(1_048_576), 1e-6);
+            Near(0.0, DamageFormulaPolicy.ComputeTotalWarOverkillScore(0), 1e-9);
+        });
+    }
+
+    private static void RunBuffCatalogTests()
+    {
+        Case("buff.uncapped_over_999_atk", () =>
+        {
+            // Real TSK SkillValue1 uses 0.01% units (80000 = +800%, 60000 = +600%, 50000 = +500%)
+            var buffs = new List<BuffSnapshot>
+            {
+                new BuffSnapshot { SkillType = 300, Value1 = 80000, RemainingCt = 20 },
+                new BuffSnapshot { SkillType = 320, Value1 = 60000, RemainingCt = 15 },
+                new BuffSnapshot { SkillType = 360, Value1 = 50000, RemainingCt = 10 },
+            };
+            var s = BuffCatalogPolicy.SummarizeUnitBuffs(buffs);
+            Near(1900.0, s.AtkPct, 1e-9, "must not cap at +999%");
+        });
+
+        Case("buff.named_debuffs_dedup_same_add_distinct", () =>
+        {
+            var buffs = new List<BuffSnapshot>
+            {
+                new BuffSnapshot { SkillType = 414, Value1 = 5000 }, // Target +50%
+                new BuffSnapshot { SkillType = 414, Value1 = 5000 }, // duplicate Target must not stack
+                new BuffSnapshot { SkillType = 425, Value1 = 2000 }, // Stigmata +20%
+                new BuffSnapshot { SkillType = 429, Value1 = 2000 }, // ExtremelyCold +20%
+            };
+            var s = BuffCatalogPolicy.SummarizeUnitBuffs(buffs);
+            Near(90.0, s.NamedDebuffPct, 1e-9);
+        });
+
+        Case("buff.over_rush_detection", () =>
+        {
+            var buffs = new List<BuffSnapshot> { new BuffSnapshot { SkillType = 30043, Value1 = 300 } };
+            True(BuffCatalogPolicy.SummarizeUnitBuffs(buffs).HasOverRush);
+        });
+
+        Case("buff.ct_reduction_and_delay", () =>
+        {
+            var buffs = new List<BuffSnapshot>
+            {
+                new BuffSnapshot { SkillType = 302, Value1 = 3000 }, // SpdUp 30%
+                new BuffSnapshot { SkillType = 402, Value1 = 1000 }, // SpdDown 10%
+            };
+            Near(20.0, BuffCatalogPolicy.SummarizeUnitBuffs(buffs).CtRedPct, 1e-9);
+        });
+
+        Case("buff.dmg_taken_up_vs_down", () =>
+        {
+            var buffs = new List<BuffSnapshot>
+            {
+                new BuffSnapshot { SkillType = 404, Value1 = 5000 }, // +50%
+                new BuffSnapshot { SkillType = 304, Value1 = 2000 }, // -20%
+            };
+            Near(30.0, BuffCatalogPolicy.SummarizeUnitBuffs(buffs).DmgTakenPct, 1e-9);
+        });
+    }
+
+    private static void RunReconcileTests()
+    {
+        Case("rec.exact_segment_within_roll", () =>
+        {
+            var seg = new DamageSegmentRecord
+            {
+                AttackerIsPlayer = true,
+                BattleAtk = 10000,
+                Damage = 10050,
+                Brackets = new DamageBrackets(), // product = 1.0
+            };
+            ReconcilePolicy.EvaluateSegment(seg);
+            Near(10050.0, seg.TheoreticalDamage, 1e-6);
+            True(seg.RelativeError <= ReconcilePolicy.ExactTolerance);
+        });
+
+        Case("rec.hp_residual_zero_when_matched", () =>
+        {
+            var segs = new List<DamageSegmentRecord>
+            {
+                new DamageSegmentRecord { AttackerIsPlayer = true, BattleAtk = 5000, Damage = 5000, Brackets = new DamageBrackets() },
+                new DamageSegmentRecord { AttackerIsPlayer = true, BattleAtk = 3000, Damage = 3000, Brackets = new DamageBrackets() },
+            };
+            foreach (var s in segs) ReconcilePolicy.EvaluateSegment(s);
+            var sum = ReconcilePolicy.Summarize(segs, 10000, 2000, 0, 0, 5000, 5000, 0);
+            Eq(0L, sum.ResidualHp);
+            Eq(2, sum.ExactMatches);
+            Eq(0, sum.UnexplainedSegments);
+        });
+
+        Case("rec.hp_residual_detects_missed_hook", () =>
+        {
+            var segs = new List<DamageSegmentRecord>
+            {
+                new DamageSegmentRecord { AttackerIsPlayer = true, BattleAtk = 5000, Damage = 5000, Brackets = new DamageBrackets() },
+            };
+            foreach (var s in segs) ReconcilePolicy.EvaluateSegment(s);
+            // Enemy lost 8000 HP, we only logged 5000 -> residual must be +3000
+            var sum = ReconcilePolicy.Summarize(segs, 10000, 2000, 0, 0, 5000, 5000, 0);
+            Eq(3000L, sum.ResidualHp);
+        });
+
+        Case("rec.overkill_on_kill_not_negative_residual", () =>
+        {
+            var segs = new List<DamageSegmentRecord>
+            {
+                new DamageSegmentRecord { AttackerIsPlayer = true, BattleAtk = 20000, Damage = 25000, Brackets = new DamageBrackets() },
+            };
+            var sum = ReconcilePolicy.Summarize(segs, 10000, 0, 0, 0, 5000, 5000, 0);
+            Eq(0L, sum.ResidualHp);
+        });
+
+        Case("rec.unexplained_segment_flagged", () =>
+        {
+            var seg = new DamageSegmentRecord
+            {
+                AttackerIsPlayer = true,
+                BattleAtk = 10000,
+                Damage = 35000,
+                Brackets = new DamageBrackets(),
+            };
+            ReconcilePolicy.EvaluateSegment(seg);
+            var sum = ReconcilePolicy.Summarize(new[] { seg }, 50000, 15000, 0, 0, 5000, 5000, 0);
+            Eq(1, sum.UnexplainedSegments);
+        });
+    }
+
+    private static void RunJsonlTests()
+    {
+        Case("json.escape_quotes_backslashes_newlines", () =>
+        {
+            string raw = "A\"B\\C\nD\rE\tF";
+            string esc = JsonText.Q(raw);
+            using var doc = JsonDocument.Parse("{\"v\":" + esc + "}");
+            Eq(raw, doc.RootElement.GetProperty("v").GetString());
+        });
+
+        Case("json.serialize_api_sync_valid", () =>
+        {
+            string line = JsonlSerializer.SerializeApiSync("BattleStart", "{\"code\":1000}", "B-test-0001");
+            using var doc = JsonDocument.Parse(line);
+            Eq("api_sync", doc.RootElement.GetProperty("type").GetString());
+            Eq("BattleStart", doc.RootElement.GetProperty("endpoint").GetString());
+        });
+
+        Case("json.serialize_battle_start_valid", () =>
+        {
+            var info = new BattleStartInfo
+            {
+                BattleRef = "B-test-0001",
+                StageName = "総力戦 \"Boss\"\\1",
+                TimeLimitCt = 180,
+                RocketStart = "PERFECT",
+                RocketStartAdvance = 10,
+                PlayerTeamMaxHp = 50000,
+                EnemyTeamMaxHp = 1000000,
+                Allies = new List<UnitInitialInfo> { new UnitInitialInfo { SlotIndex = 0, IsPlayer = true, UnitId = 101, Name = "ヴィーナス", Attack = 5000, MinWt = 11, MaxWt = 14 } },
+            };
+            string line = JsonlSerializer.SerializeBattleStart(info);
+            using var doc = JsonDocument.Parse(line);
+            Eq("battle_start", doc.RootElement.GetProperty("type").GetString());
+            Eq("PERFECT", doc.RootElement.GetProperty("rocket_start").GetString());
+            Eq("ヴィーナス", doc.RootElement.GetProperty("allies")[0].GetProperty("name").GetString());
+        });
+
+        Case("json.serialize_tick_snapshot_valid", () =>
+        {
+            var snap = new TickSnapshot
+            {
+                Ct = 12, MaxCt = 180, Wave = 1, Phase = "Move", OverRushCap = 300,
+                PlayerTeam = new TeamSnapshot { Hp = 40000, MaxHp = 50000, ExGauge = 250, MaxExGauge = 400, RushCount = 45 },
+                EnemyTeam = new TeamSnapshot { Hp = 800000, MaxHp = 1000000, StunGauge = 3, MaxStunGauge = 8 },
+                Units = new List<UnitSnapshot>
+                {
+                    new UnitSnapshot
+                    {
+                        SlotIndex = 0, IsPlayer = true, UnitId = 101, Name = "光リィベル", BattleAtk = 25000, CtPos = 5,
+                        Buffs = new List<BuffSnapshot> { new BuffSnapshot { EffectId = 1, SkillType = 30043, TypeName = "OverRush(300)", Value1 = 300, RemainingCt = 30 } }
+                    }
+                }
+            };
+            string line = JsonlSerializer.SerializeTickSnapshot("B-test-0001", snap);
+            using var doc = JsonDocument.Parse(line);
+            Eq("tick_snapshot", doc.RootElement.GetProperty("type").GetString());
+            Eq(300, doc.RootElement.GetProperty("over_rush_cap").GetInt32());
+            Eq(30, doc.RootElement.GetProperty("units")[0].GetProperty("buffs")[0].GetProperty("rem_ct").GetInt32());
+        });
+
+        Case("json.serialize_action_commit_valid", () =>
+        {
+            var a = new ActionCommitRecord
+            {
+                Seq = 1, Ct = 12, Wave = 1, CommandKind = "Attack", LeaderSlot = 0, TargetSlot = 2,
+                ActorSlots = new List<int> { 0, 2 }, SampledBaseCt = new List<int> { 12, 14 }, ReturnCt = new List<int> { 6, 7 },
+            };
+            string line = JsonlSerializer.SerializeActionCommit("B-test-0001", a);
+            using var doc = JsonDocument.Parse(line);
+            Eq("action_commit", doc.RootElement.GetProperty("type").GetString());
+            Eq(12, doc.RootElement.GetProperty("sampled_base_ct")[0].GetInt32());
+        });
+
+        Case("json.serialize_damage_segment_and_summary_valid", () =>
+        {
+            var d = new DamageSegmentRecord
+            {
+                Seq = 1, Ct = 15, Wave = 1, HitKind = "Skill", AttackerIsPlayer = true,
+                AttackerName = "ヴィーナス", TargetName = "Boss", Damage = 1234567, BattleAtk = 15000,
+                IsCritical = true, Compatibility = 1, RushCount = 80,
+                Brackets = DamageFormulaPolicy.BuildBrackets(400, 0, true, 50, 1, 0, true, 0, 50, 0, 50, 80, 101, 0, 0, 0),
+            };
+            ReconcilePolicy.EvaluateSegment(d);
+            using var doc1 = JsonDocument.Parse(JsonlSerializer.SerializeDamageSegment("B-test-0001", d));
+            Eq("damage_segment", doc1.RootElement.GetProperty("type").GetString());
+            Eq(1234567L, doc1.RootElement.GetProperty("damage").GetInt64());
+
+            var sum = new BattleSummaryInfo
+            {
+                BattleRef = "B-test-0001", Result = "WIN", EndCt = 90, MaxCt = 180, RemainingCt = 90,
+                MaxRush = 101, MaxSingleHitDamage = 1234567, OverkillDamage = 500000,
+                DegradedHooks = new List<string> { "OptionalHook" },
+            };
+            using var doc2 = JsonDocument.Parse(JsonlSerializer.SerializeBattleSummary(sum));
+            Eq("battle_summary", doc2.RootElement.GetProperty("type").GetString());
+            Eq("WIN", doc2.RootElement.GetProperty("result").GetString());
+        });
+
+        Case("json.async_writer_flushes_on_dispose", () =>
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "tskm_test_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (var w = new AsyncJsonlWriter(tmpDir))
+                {
+                    w.Enqueue("B-tmp-0001", "{\"type\":\"battle_start\"}");
+                    w.Enqueue("B-tmp-0001", "{\"type\":\"battle_summary\"}");
+                }
+                string file = Path.Combine(tmpDir, "B-tmp-0001.jsonl");
+                True(File.Exists(file), "jsonl file must exist after dispose");
+                var lines = File.ReadAllLines(file);
+                Eq(2, lines.Length);
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        });
+    }
+
+    private static void RunSessionAndHudTests()
+    {
+        Case("session.battle_ref_monotonic", () =>
+        {
+            var alloc = new BattleRefAllocator("261129-170000");
+            Eq("B-261129-170000-0001", alloc.Next());
+            Eq("B-261129-170000-0002", alloc.Next());
+        });
+
+        Case("session.full_lifecycle_emits_all_jsonl_types", () =>
+        {
+            var emitted = new List<(string Ref, string Line)>();
+            var store = new BattleSessionStore(new BattleRefAllocator("test"), (r, l) => emitted.Add((r, l)));
+
+            string bref = store.BeginBattle(new BattleStartInfo { StageName = "TestStage", TimeLimitCt = 180, PlayerTeamMaxHp = 30000, EnemyTeamMaxHp = 100000 });
+            store.RecordRocketStart(3);
+            store.RecordTickSnapshot(new TickSnapshot
+            {
+                Ct = 10, MaxCt = 180, Wave = 1, Phase = "Move",
+                PlayerTeam = new TeamSnapshot { Hp = 30000, MaxHp = 30000, ExGauge = 200, MaxExGauge = 400, RushCount = 10 },
+                EnemyTeam = new TeamSnapshot { Hp = 100000, MaxHp = 100000, StunGauge = 5, MaxStunGauge = 5 },
+            });
+            store.RecordActionCommit(new ActionCommitRecord { Ct = 10, CommandKind = "Attack", LeaderSlot = 0, ActorUnitId = 1, ActorName = "Venus" });
+            store.RecordSampledReturnCt(0, 12, 6);
+            store.RecordDamageSegment(new DamageSegmentRecord
+            {
+                Ct = 10, HitKind = "Normal", AttackerIsPlayer = true, AttackerSlot = 0, AttackerUnitId = 1, AttackerName = "Venus",
+                TargetName = "Boss", Damage = 100000, BattleAtk = 10000, TargetTeamHpBefore = 100000, TargetTeamHpAfter = 0,
+                Brackets = DamageFormulaPolicy.BuildBrackets(1000, 0, false, 0, 0, 0, false, 0, 0, 0, 0, 1, 101, 0, 0, 0),
+            });
+            store.RecordTickSnapshot(new TickSnapshot
+            {
+                Ct = 10, MaxCt = 180, Wave = 1, Phase = "End",
+                PlayerTeam = new TeamSnapshot { Hp = 30000, MaxHp = 30000, ExGauge = 240, MaxExGauge = 400, RushCount = 11 },
+                EnemyTeam = new TeamSnapshot { Hp = 0, MaxHp = 100000 },
+            });
+            var sum = store.EndBattle("WIN");
+
+            Eq(bref, sum.BattleRef);
+            Eq("WIN", sum.Result);
+            Eq(100000L, sum.TotalPlayerDamage);
+            Eq(0L, sum.Reconcile.ResidualHp);
+            True(emitted.Any(e => e.Line.Contains("\"type\":\"battle_start\"")));
+            True(emitted.Any(e => e.Line.Contains("\"type\":\"tick_snapshot\"")));
+            True(emitted.Any(e => e.Line.Contains("\"type\":\"action_commit\"")));
+            True(emitted.Any(e => e.Line.Contains("\"type\":\"damage_segment\"")));
+            True(emitted.Any(e => e.Line.Contains("\"type\":\"battle_summary\"")));
+        });
+
+        Case("session.retry_closes_previous_battle_without_loss", () =>
+        {
+            var emitted = new List<(string Ref, string Line)>();
+            var store = new BattleSessionStore(new BattleRefAllocator("retry"), (r, l) => emitted.Add((r, l)));
+
+            string b1 = store.BeginBattle(new BattleStartInfo { StageName = "Raid", EnemyTeamMaxHp = 500000 });
+            store.RecordDamageSegment(new DamageSegmentRecord { Ct = 5, AttackerIsPlayer = true, Damage = 50000, BattleAtk = 50000 });
+            string b2 = store.BeginBattle(new BattleStartInfo { StageName = "Raid", EnemyTeamMaxHp = 500000 });
+
+            True(b1 != b2, "retry must allocate a new battle ref");
+            True(emitted.Any(e => e.Ref == b1 && e.Line.Contains("\"result\":\"RETRY\"")), "previous run must close as RETRY");
+        });
+
+        Case("session.degraded_hook_propagates_to_summary_and_hud", () =>
+        {
+            var store = new BattleSessionStore(new BattleRefAllocator("deg"));
+            store.RegisterDegradedHook("TSKBattleNote.MissingHook");
+            store.BeginBattle(new BattleStartInfo { StageName = "S1" });
+            var ui = store.GetUiSnapshot();
+            Eq(1, ui.Degraded.Count);
+            var rows = HudFormatPolicy.BuildRows(HudViewMode.Timeline, ui.BattleRef, ui.StageName, ui.InBattle, true, ui.Snap, ui.Stats, ui.Recent, ui.Summary, ui.Degraded);
+            True(rows.Any(r => r.Tone == HudRowTone.Warn && r.Text.Contains("TSKBattleNote.MissingHook")));
+        });
+
+        Case("hud.formats_all_four_views_cleanly", () =>
+        {
+            var snap = new TickSnapshot
+            {
+                Ct = 25, MaxCt = 180, Wave = 1, OverRushCap = 300,
+                PlayerTeam = new TeamSnapshot { Hp = 45000, MaxHp = 50000, ExGauge = 310, MaxExGauge = 400, RushCount = 120 },
+                EnemyTeam = new TeamSnapshot { Hp = 200000, MaxHp = 500000, WeakIsWarning = true, WeakGaugeValue = 300 },
+                Units = new List<UnitSnapshot>
+                {
+                    new UnitSnapshot
+                    {
+                        SlotIndex = 0, IsPlayer = true, Name = "Venus", BattleAtk = 32000, CtPos = 25, MinWt = 11, MaxWt = 14, Weight = 30,
+                        Buffs = new List<BuffSnapshot> { new BuffSnapshot { SkillType = 300, TypeName = "ATK+", Value1 = 1200, RemainingCt = 18 } }
+                    },
+                    new UnitSnapshot { SlotIndex = 0, IsPlayer = false, Name = "Boss", BattleAtk = 8000, CtPos = 8, IsBoss = true, IsStun = true, StunWt = 16 }
+                }
+            };
+            var stats = new List<UnitAggregateStats> { new UnitAggregateStats { IsPlayer = true, SlotIndex = 0, Name = "Venus", TotalDamage = 300000, MaxHit = 150000, HitCount = 4, CritCount = 4 } };
+            var segs = new List<DamageSegmentRecord> { new DamageSegmentRecord { Ct = 20, HitKind = "Skill", AttackerIsPlayer = true, AttackerName = "Venus", TargetName = "Boss", Damage = 150000, IsCritical = true, BattleAtk = 32000 } };
+            var sum = new BattleSummaryInfo { BattleRef = "B-hud-0001", Result = "IN_PROGRESS", EndCt = 25, MaxCt = 180, RemainingCt = 155, TotalPlayerDamage = 300000 };
+
+            foreach (HudViewMode mode in Enum.GetValues(typeof(HudViewMode)))
+            {
+                var rows = HudFormatPolicy.BuildRows(mode, "B-hud-0001", "Stage", true, true, snap, stats, segs, sum, null);
+                True(rows.Count >= 5, $"view {mode} should emit rows");
+            }
+        });
+
+        Case("hud.offscreen_ct_format", () =>
+        {
+            Eq("24CT(+2)", HudFormatPolicy.FormatCtPos(24, false, 0));
+            Eq("24CT(+2)[晕25]", HudFormatPolicy.FormatCtPos(24, true, 25));
+            Eq("12CT", HudFormatPolicy.FormatCtPos(12, false, 0));
+        });
+
+        Case("hud.format_num_scales", () =>
+        {
+            Eq("999", HudFormatPolicy.FormatNum(999));
+            Eq("15.0k", HudFormatPolicy.FormatNum(15000));
+            Eq("2.50M", HudFormatPolicy.FormatNum(2500000));
+            Eq("1.20B", HudFormatPolicy.FormatNum(1200000000));
+        });
+
+        Case("session.has_activity_and_time_limit_update", () =>
+        {
+            var emitted = new List<string>();
+            var store = new BattleSessionStore(new BattleRefAllocator("act"), (_, l) => emitted.Add(l));
+            store.BeginBattle(new BattleStartInfo { StageName = "30CT", TimeLimitCt = 180 });
+            True(!store.HasActivity, "fresh battle before CT 1 must not report activity");
+            store.UpdateTimeLimitCt(30);
+            True(emitted.Any(l => l.Contains("\"time_limit_ct\":30")));
+            store.RecordTickSnapshot(new TickSnapshot { Ct = 1, MaxCt = 30, Wave = 1 });
+            True(store.HasActivity, "CT > 0 must mark battle active");
+        });
+
+        Case("session.heartbeat_counts_hooks", () =>
+        {
+            var store = new BattleSessionStore(new BattleRefAllocator("hb"));
+            store.BeginBattle(new BattleStartInfo { StageName = "HB" });
+            store.RecordHookHit("dmgSkill");
+            store.RecordHookHit("dmgSkill");
+            store.RecordHookHit("move");
+            Eq("dmgSkill=2 move=1", store.FormatHeartbeat());
+        });
+    }
+}

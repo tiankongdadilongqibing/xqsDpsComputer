@@ -1,0 +1,58 @@
+========================================================================
+TskAnalyzer v0.1.0 — 《ティンクルスターナイツ》实时战斗数据 & 战后复盘使用说明
+========================================================================
+
+【一、安装与首次启动】
+1. 本工具已直接部署到 D:\dmmplayer\Twinkle_StarKnightsX\ 目录中：
+   - BepInEx 6 (IL2CPP) 核心框架（winhttp.dll / doorstop_config.ini / dotnet/ / BepInEx/core/）
+   - 插件本体：BepInEx\plugins\TskAnalyzer\TskAnalyzer.dll
+   - 离线复盘入口：tsk_replay.py（及 _tskm_work\sim-solver\）
+2. 首次启动游戏（通过 DMM GAME PLAYER 启动 twinkle_starknightsX.exe）时：
+   - BepInEx 会自动联网下载 Unity 2021.3.25 对应基库并生成 BepInEx\interop\*.dll（首次约需 30–60 秒，之后启动秒开）。
+   - 若控制台或 BepInEx\LogOutput.log 出现 `[TskAnalyzer] v0.1.0 loaded`，即表示加载成功。
+3. 卸载/临时关闭：将根目录 doorstop_config.ini 中的 `enabled = true` 改为 `enabled = false` 即可彻底禁用，不改动游戏本体文件。
+
+【二、战斗内实时 HUD 操作】
+面板默认停靠于画面右上角，完全点击穿透（不会遮挡底部指令区与左侧 ACT 轨道）。
+  F5                 切换至「CT 轨道」视图（0–30 CT 精确位置、BattleATK、WT、重量、蓄力/眩晕、修女槽）
+  F6                 切换至「乘区伤害」视图（角色总伤/占比/暴击率 + 最近伤害段 A–I 乘区与公式误差）
+  F7                 切换至「Buff 倒计时」视图（突破游戏 UI +999% 封顶的真实叠加值 + 每条 Buff 精确剩余 CT）
+  F8                 切换至「汇总对账」视图（MaxRush、最大单回合伤、Overkill、总力战估算分、HP 残差对账）
+  F9                 开关整个面板显隐
+  F10                切换是否显示敌方单位与敌方伤害
+  PageUp / PageDown  上下滚动长列表
+  按住 Shift          瞬时隐藏面板（松开立即恢复）
+
+配置文件位置：BepInEx\config\dev.tskanalyzer.cfg
+  - Overlay/OverlayMode: ugui（默认）| imgui（兼容回退）| none（仅后台录盘不开界面）
+  - Overlay/PanelOpacity: 背景透明度（0.20–0.95，默认 0.72）
+  - Overlay/ShiftInstantHide: 按住 Shift 瞬隐（默认 true）
+  - Capture/CaptureApiSync: 被动记录 battle/start、unit/list、warehouse/list 明文 JSON（默认 true）
+
+【三、战斗记录落盘与中途重开（リトライ）保护】
+- 每场战斗独立写入：BepInEx\plugins\TskAnalyzer\logs\B-<启动时间>-<序号>.jsonl
+- 采用后台线程逐行增量追加，零卡顿；总力战中途点「リトライ」重开时，上一局会自动结算为 result=RETRY 并完整保留，新开局自动分配新编号。
+
+【四、战后最优策略复盘（Beam Search 求解器）】
+在游戏目录打开 PowerShell / 终端运行：
+  1) 列出所有已录制战斗：
+       python tsk_replay.py --list
+  2) 复盘最近一场战斗（默认总力战得分最大化 total_war）：
+       python tsk_replay.py --latest
+  3) 按“最速通关（最大剩余 CT）”或“最大总伤害”复盘：
+       python tsk_replay.py --latest --objective fastest_clear --beam 32
+       python tsk_replay.py --latest --objective max_damage --beam 32
+  4) 复盘指定场次并测试最速/最慢 CT 抽签边界：
+       python tsk_replay.py B-261129-180000-0001 --base-ct min
+
+报告输出位置：BepInEx\plugins\TskAnalyzer\reports\<battle_ref>_<objective>.md（与 .json）
+报告包含：
+  - C#/Python 公式对账精度与 HP 残差检查
+  - 实战操作轴 vs 最优解操作轴（结果、结束 CT、总伤害、最大回合伤、Overkill、总力战分提升差值）
+  - 逐决策点分歧清单（具体到第几步、哪一 CT 建议把什么指令改成什么指令）
+  - 最优解完整操作轴
+
+【五、游戏版本热更后的快速自检】
+每次游戏更新后，可运行以下命令在 10 秒内验证全部 17 个 Hook 签名是否仍然匹配：
+  python _tskm_work\tools\symbol_diff.py
+若某个 Hook 签名变更，插件启动时会自动隔离降级并在 HUD 顶部用橙色提示具体缺失的 Hook，不会导致游戏崩溃。

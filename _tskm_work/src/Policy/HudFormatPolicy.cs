@@ -1,0 +1,296 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using TskAnalyzer.Model;
+
+namespace TskAnalyzer.Policy;
+
+public enum HudViewMode
+{
+    Timeline = 0, // F5: CT轨道与队伍状态
+    Damage = 1,   // F6: 实时伤害与A-I乘区
+    Buffs = 2,    // F7: Buff/Debuff精确剩余CT与无封顶数值
+    Summary = 3,  // F8: 战况汇总与HP残差对账
+}
+
+public enum HudRowTone
+{
+    Header,
+    Ally,
+    Enemy,
+    Neutral,
+    Warn,
+    Dim,
+    Highlight,
+}
+
+public sealed class HudRow
+{
+    public string Text;
+    public HudRowTone Tone;
+
+    public HudRow(string text, HudRowTone tone)
+    {
+        Text = text;
+        Tone = tone;
+    }
+}
+
+/// <summary>
+/// Pure deterministic HUD row builder. Zero Unity dependencies -- compiled &amp; tested in BehaviorTests.
+/// </summary>
+public static class HudFormatPolicy
+{
+    public static string FormatNum(long n)
+    {
+        long abs = Math.Abs(n);
+        if (abs >= 1_000_000_000L) return (n / 1_000_000_000.0).ToString("0.00", CultureInfo.InvariantCulture) + "B";
+        if (abs >= 1_000_000L) return (n / 1_000_000.0).ToString("0.00", CultureInfo.InvariantCulture) + "M";
+        if (abs >= 10_000L) return (n / 1_000.0).ToString("0.0", CultureInfo.InvariantCulture) + "k";
+        return n.ToString(CultureInfo.InvariantCulture);
+    }
+
+    public static string FormatCtPos(int ctPos, bool isStun, int stunWt)
+    {
+        string pos = ctPos > CtTimelinePolicy.VisibleTrackMaxCt
+            ? $"{ctPos}CT(+{ctPos - CtTimelinePolicy.VisibleTrackMaxCt})"
+            : $"{ctPos}CT";
+        if (isStun) pos += $"[晕{stunWt}]";
+        return pos;
+    }
+
+    public static List<HudRow> BuildRows(
+        HudViewMode view,
+        string battleRef,
+        string stageName,
+        bool inBattle,
+        bool showEnemies,
+        TickSnapshot snap,
+        IReadOnlyList<UnitAggregateStats> unitStats,
+        IReadOnlyList<DamageSegmentRecord> recentSegments,
+        BattleSummaryInfo summary,
+        IReadOnlyList<string> degradedHooks)
+    {
+        var rows = new List<HudRow>(32);
+        string modeTag = view switch
+        {
+            HudViewMode.Timeline => "CT轨道",
+            HudViewMode.Damage => "乘区伤害",
+            HudViewMode.Buffs => "Buff倒计时",
+            HudViewMode.Summary => "汇总对账",
+            _ => "概览",
+        };
+
+        string header = $"[TskAnalyzer v{BuildInfo.Version}] {modeTag} | {(string.IsNullOrEmpty(battleRef) ? "待机" : battleRef)}";
+        if (!string.IsNullOrEmpty(stageName)) header += $" ({stageName})";
+        rows.Add(new HudRow(header, HudRowTone.Header));
+
+        rows.Add(new HudRow("F5:CT轨道  F6:乘区伤害  F7:Buff倒计时  F8:汇总对账  F9:显隐  F10:敌方  Shift:瞬隐", HudRowTone.Dim));
+
+        if (degradedHooks != null && degradedHooks.Count > 0)
+        {
+            rows.Add(new HudRow($"[降级警告] {degradedHooks.Count} 项Hook缺失: {string.Join(", ", degradedHooks.Take(3))}", HudRowTone.Warn));
+        }
+
+        if (snap == null)
+        {
+            rows.Add(new HudRow(inBattle ? "等待首个战斗快照..." : "未进入战斗（进入关卡后自动采集，战后增量落盘 .jsonl）", HudRowTone.Neutral));
+            if (summary != null && !string.IsNullOrEmpty(summary.BattleRef))
+            {
+                AppendSummarySection(rows, summary);
+            }
+            return rows;
+        }
+
+        // Shared top telemetry strip
+        int remCt = snap.MaxCt > 0 ? Math.Max(0, snap.MaxCt - snap.Ct) : 0;
+        double rushMult = DamageFormulaPolicy.ComputeRushMultiplier(snap.PlayerTeam.RushCount, snap.OverRushCap);
+        string topLine = $"CT:{snap.Ct}/{snap.MaxCt}(余{remCt}) W{snap.Wave} | " +
+                         $"EX:{snap.PlayerTeam.ExGauge}/{snap.PlayerTeam.MaxExGauge} | " +
+                         $"RUSH:{snap.PlayerTeam.RushCount}({rushMult.ToString("0.00", CultureInfo.InvariantCulture)}x" +
+                         (snap.OverRushCap > 101 ? "/OR300" : "") + ")";
+        rows.Add(new HudRow(topLine, HudRowTone.Highlight));
+
+        string hpLine = $"我方HP:{FormatNum(snap.PlayerTeam.Hp)}/{FormatNum(snap.PlayerTeam.MaxHp)} 晕:{snap.PlayerTeam.StunGauge}/{snap.PlayerTeam.MaxStunGauge}" +
+                        (snap.PlayerTeam.BarrierValue > 0 ? $" 盾:{FormatNum(snap.PlayerTeam.BarrierValue)}" : "") +
+                        $"  |  敌方HP:{FormatNum(snap.EnemyTeam.Hp)}/{FormatNum(snap.EnemyTeam.MaxHp)} 晕:{snap.EnemyTeam.StunGauge}/{snap.EnemyTeam.MaxStunGauge}" +
+                        (snap.EnemyTeam.WeakIsWarning ? $" WEAK:{snap.EnemyTeam.WeakGaugeValue}" : "");
+        rows.Add(new HudRow(hpLine, HudRowTone.Neutral));
+
+        switch (view)
+        {
+            case HudViewMode.Timeline:
+                BuildTimelineView(rows, snap, showEnemies);
+                break;
+            case HudViewMode.Damage:
+                BuildDamageView(rows, unitStats, recentSegments, showEnemies);
+                break;
+            case HudViewMode.Buffs:
+                BuildBuffsView(rows, snap, showEnemies);
+                break;
+            case HudViewMode.Summary:
+                BuildSummaryView(rows, summary, unitStats);
+                break;
+        }
+
+        return rows;
+    }
+
+    private static void BuildTimelineView(List<HudRow> rows, TickSnapshot snap, bool showEnemies)
+    {
+        rows.Add(new HudRow("---- 行动轨道 (0CT=行动线, 22CT=可见边, 30CT=硬上限) ----", HudRowTone.Dim));
+
+        var ordered = snap.Units
+            .Where(u => !u.IsDead && (showEnemies || u.IsPlayer))
+            .OrderBy(u => u.CtPos)
+            .ThenBy(u => u.IsPlayer ? 0 : 1)
+            .ThenBy(u => u.SlotIndex)
+            .ToList();
+
+        foreach (var u in ordered)
+        {
+            var (atkPct, crtPct, crtDmgPct, ctRedPct, dmgTakenPct, namedPct, _) =
+                BuffCatalogPolicy.SummarizeUnitBuffs(u.Buffs);
+            string side = u.IsPlayer ? "我" : "敌";
+            string flags = "";
+            if (u.IsArrive) flags += "[ACT]";
+            if (u.IsUnison) flags += "[UNI]";
+            if (u.IsRumble) flags += "[RMB]";
+            if (u.IsSuperCharge) flags += "[S-CHG]";
+            else if (u.IsCharge) flags += "[CHG]";
+            if (u.IsBoss) flags += "[BOSS]";
+
+            string buffBrief = "";
+            if (Math.Abs(atkPct) > 0.5) buffBrief += $" ATK+{atkPct:0}%";
+            if (Math.Abs(ctRedPct) > 0.5) buffBrief += $" CT-{ctRedPct:0}%";
+            if (Math.Abs(crtDmgPct) > 0.5) buffBrief += $" 暴伤+{crtDmgPct:0}%";
+            if (Math.Abs(dmgTakenPct) > 0.5) buffBrief += $" 易伤+{dmgTakenPct:0}%";
+            if (Math.Abs(namedPct) > 0.5) buffBrief += $" 异名+{namedPct:0}%";
+
+            string line = $"{FormatCtPos(u.CtPos, u.IsStun, u.StunWt),-11} [{side}{u.SlotIndex + 1}] {Trunc(u.Name, 10),-10} " +
+                          $"ATK:{FormatNum(u.BattleAtk)} WT:{u.MinWt}-{u.MaxWt} W:{u.Weight}{flags}{buffBrief}";
+            rows.Add(new HudRow(line, u.IsPlayer ? HudRowTone.Ally : HudRowTone.Enemy));
+        }
+
+        if (snap.Sisters != null && snap.Sisters.Count > 0)
+        {
+            var sParts = snap.Sisters.Select(s => $"{Trunc(s.Name, 8)}:{s.GaugeNow}/{s.GaugeMax}(用{s.UsesCount})");
+            rows.Add(new HudRow("修女: " + string.Join(" | ", sParts), HudRowTone.Neutral));
+        }
+    }
+
+    private static void BuildDamageView(
+        List<HudRow> rows,
+        IReadOnlyList<UnitAggregateStats> unitStats,
+        IReadOnlyList<DamageSegmentRecord> recentSegments,
+        bool showEnemies)
+    {
+        rows.Add(new HudRow("---- 角色伤害统计 ----", HudRowTone.Dim));
+        if (unitStats != null && unitStats.Count > 0)
+        {
+            long totalAlly = unitStats.Where(x => x.IsPlayer).Sum(x => x.TotalDamage);
+            foreach (var st in unitStats.Where(x => showEnemies || x.IsPlayer).OrderByDescending(x => x.TotalDamage))
+            {
+                double share = (st.IsPlayer && totalAlly > 0) ? (100.0 * st.TotalDamage / totalAlly) : 0.0;
+                double critRate = st.HitCount > 0 ? (100.0 * st.CritCount / st.HitCount) : 0.0;
+                string side = st.IsPlayer ? "我" : "敌";
+                string line = $"[{side}{st.SlotIndex + 1}] {Trunc(st.Name, 10),-10} 总:{FormatNum(st.TotalDamage),8} " +
+                              $"({share:0.0}%) 单次最高:{FormatNum(st.MaxHit),8} 命中:{st.HitCount} 暴:{critRate:0}%";
+                rows.Add(new HudRow(line, st.IsPlayer ? HudRowTone.Ally : HudRowTone.Enemy));
+            }
+        }
+
+        rows.Add(new HudRow("---- 最近伤害段与 A-I 乘区明细 ----", HudRowTone.Dim));
+        if (recentSegments != null && recentSegments.Count > 0)
+        {
+            int start = Math.Max(0, recentSegments.Count - 8);
+            for (int i = recentSegments.Count - 1; i >= start; i--)
+            {
+                var seg = recentSegments[i];
+                if (!showEnemies && !seg.AttackerIsPlayer) continue;
+                var b = seg.Brackets;
+                string crit = seg.IsCritical ? "暴" : "非";
+                string err = seg.TheoreticalDamage > 0
+                    ? $" 误:{(seg.RelativeError * 100.0).ToString("0.0", CultureInfo.InvariantCulture)}%"
+                    : "";
+                string line = $"CT{seg.Ct,3} [{seg.HitKind}] {Trunc(seg.AttackerName, 7)}->{Trunc(seg.TargetName, 7)} " +
+                              $"{FormatNum(seg.Damage)} ({crit}) A:{b.A_SkillRate:0.0} B:{b.B_CritMult:0.0} C:{b.C_AttrMult:0.0} " +
+                              $"D:{b.D_StunMult:0.0} E:{b.E_DmgTakenMult:0.0} F:{b.F_NamedDebuffMult:0.0} G:{b.G_RushMult:0.00}{err}";
+                rows.Add(new HudRow(line, seg.AttackerIsPlayer ? HudRowTone.Ally : HudRowTone.Enemy));
+            }
+        }
+    }
+
+    private static void BuildBuffsView(List<HudRow> rows, TickSnapshot snap, bool showEnemies)
+    {
+        rows.Add(new HudRow("---- Buff/Debuff 精确剩余CT (突破 UI +999% 封顶) ----", HudRowTone.Dim));
+        foreach (var u in snap.Units.Where(u => !u.IsDead && (showEnemies || u.IsPlayer)))
+        {
+            var (atkPct, crtPct, crtDmgPct, ctRedPct, dmgTakenPct, namedPct, overRush) =
+                BuffCatalogPolicy.SummarizeUnitBuffs(u.Buffs);
+            string side = u.IsPlayer ? "我" : "敌";
+            string header = $"[{side}{u.SlotIndex + 1}] {Trunc(u.Name, 10)} (Buff数:{u.Buffs.Count}) " +
+                            $"ATK+{atkPct:0}% 暴率+{crtPct:0}% 暴伤+{crtDmgPct:0}% CT-{ctRedPct:0}% 易伤+{dmgTakenPct:0}% 异名+{namedPct:0}%" +
+                            (overRush ? " [OverRush]" : "");
+            rows.Add(new HudRow(header, u.IsPlayer ? HudRowTone.Ally : HudRowTone.Enemy));
+
+            var important = u.Buffs
+                .Where(b => b.RemainingCt > 0 || b.Value1 != 0)
+                .OrderBy(b => b.RemainingCt <= 0 ? 9999 : b.RemainingCt)
+                .Take(5);
+            foreach (var b in important)
+            {
+                string rem = b.RemainingCt > 0 ? $"余{b.RemainingCt}CT" : "常驻";
+                string valTxt = (b.Category == BuffCatalogPolicy.CatAtk || b.Category == BuffCatalogPolicy.CatCritRate ||
+                                 b.Category == BuffCatalogPolicy.CatCritDmg || b.Category == BuffCatalogPolicy.CatCtSpd ||
+                                 b.Category == BuffCatalogPolicy.CatDmgTaken || b.Category == BuffCatalogPolicy.CatNamedDebuff)
+                    ? $"{BuffCatalogPolicy.RawToPercent(b.Value1):0.#}%"
+                    : $"{b.Value1}";
+                rows.Add(new HudRow($"   • {b.TypeName} ({valTxt}) [{rem}]", HudRowTone.Neutral));
+            }
+        }
+    }
+
+    private static void BuildSummaryView(
+        List<HudRow> rows,
+        BattleSummaryInfo summary,
+        IReadOnlyList<UnitAggregateStats> unitStats)
+    {
+        if (summary == null)
+        {
+            rows.Add(new HudRow("暂无汇总数据", HudRowTone.Neutral));
+            return;
+        }
+        AppendSummarySection(rows, summary);
+        if (unitStats != null && unitStats.Count > 0)
+        {
+            rows.Add(new HudRow("---- 角色行动统计 ----", HudRowTone.Dim));
+            foreach (var st in unitStats.Where(x => x.IsPlayer).OrderByDescending(x => x.TotalDamage))
+            {
+                rows.Add(new HudRow(
+                    $"[我{st.SlotIndex + 1}] {Trunc(st.Name, 10),-10} 伤:{FormatNum(st.TotalDamage),8} 行动:{st.ActionCount} EX1:{st.Ex1Count} EX2:{st.Ex2Count} 蓄:{st.ChargeCount}",
+                    HudRowTone.Ally));
+            }
+        }
+    }
+
+    private static void AppendSummarySection(List<HudRow> rows, BattleSummaryInfo s)
+    {
+        rows.Add(new HudRow($"---- 战况汇总 ({s.BattleRef} | {s.Result}) ----", HudRowTone.Header));
+        rows.Add(new HudRow($"CT:{s.EndCt}/{s.MaxCt}(余{s.RemainingCt}) MaxRush:{s.MaxRush} 行动:{s.ActionCount} 连携:{s.UnisonCount} 蓄力:{s.ChargeCount} 修女:{s.SisterSkillCount}", HudRowTone.Neutral));
+        rows.Add(new HudRow($"总输出:{FormatNum(s.TotalPlayerDamage)} 单次最高:{FormatNum(s.MaxSingleHitDamage)} 最大回合伤:{FormatNum(s.MaxTurnDamage)} Overkill:{FormatNum(s.OverkillDamage)}", HudRowTone.Highlight));
+        rows.Add(new HudRow($"总力战估算分: 最大伤害分={s.TotalWarMaxDamageScore:0} | Overkill分={s.TotalWarOverkillScore:0}", HudRowTone.Neutral));
+        var r = s.Reconcile;
+        HudRowTone recTone = (r.ResidualHp == 0 && r.UnexplainedSegments == 0) ? HudRowTone.Highlight : HudRowTone.Warn;
+        rows.Add(new HudRow(
+            $"对账: 段={r.TotalSegments} 精确={r.ExactMatches} 近似={r.ApproxMatches} 未解={r.UnexplainedSegments} 均误={(r.MeanRelativeError * 100.0):0.00}% HP残差={r.ResidualHp}",
+            recTone));
+    }
+
+    private static string Trunc(string s, int maxLen)
+    {
+        if (string.IsNullOrEmpty(s)) return "?";
+        return s.Length <= maxLen ? s : s.Substring(0, maxLen);
+    }
+}

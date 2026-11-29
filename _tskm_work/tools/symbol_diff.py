@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""
+Post-update symbol signature verifier for TskAnalyzer (Evolution #5 from tsk_bepinex_architecture.md).
+Checks every entry in hooks-manifest.json against an Assembly-CSharp.dll (using metascan.exe)
+or against a pre-dumped metadata text file. Strictly ASCII stdout for GBK console safety.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_MANIFEST = os.path.join(SCRIPT_DIR, "hooks-manifest.json")
+METASCAN_EXE = r"D:\dmmplayer\dev\metascan\bin\Release\net6.0\metascan.exe"
+
+
+def normalize_type(t: str) -> str:
+    return (
+        t.replace("Il2CppSystem.Collections.Generic.", "System.Collections.Generic.")
+        .replace("/", "+")
+        .strip()
+    )
+
+
+def inspect_dll_type(dll_path: str, type_name: str) -> list[str]:
+    if not os.path.exists(METASCAN_EXE):
+        raise FileNotFoundError(f"metascan.exe not found at {METASCAN_EXE}")
+    p = subprocess.run(
+        [METASCAN_EXE, dll_path, "type", type_name],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if p.returncode != 0:
+        return []
+    return [line.strip() for line in p.stdout.splitlines() if line.strip().startswith("M ")]
+
+
+def inspect_dump_text(dump_path: str) -> dict[str, list[str]]:
+    by_type: dict[str, list[str]] = {}
+    cur = None
+    with open(dump_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("== [Assembly-CSharp.dll] "):
+                parts = line[len("== [Assembly-CSharp.dll] "):].strip().split(" ")
+                cur = parts[1] if len(parts) > 1 else parts[0]
+                by_type[cur] = []
+            elif cur and line.startswith("  M "):
+                by_type[cur].append(line.strip())
+    return by_type
+
+
+def method_matches(lines: list[str], method: str, params: list[str]) -> bool:
+    norm_params = [normalize_type(p) for p in params]
+    for line in lines:
+        # Format from TskDumper:  M [static ]RetType Method(Type p1, Type p2)
+        # Format from metascan:   M Method(Type p1, Type p2) : RetType
+        idx = line.find(f"{method}(")
+        if idx < 0:
+            continue
+        # Ensure boundary before method name
+        if idx > 0 and line[idx - 1] not in (" ", "\t"):
+            continue
+        paren_open = idx + len(method)
+        paren_close = line.find(")", paren_open)
+        if paren_close < 0:
+            continue
+        inner = line[paren_open + 1 : paren_close].strip()
+        if not inner:
+            actual_types = []
+        else:
+            # Split top-level commas (respecting generics <...>)
+            parts = []
+            depth = 0
+            cur = []
+            for ch in inner:
+                if ch == "<":
+                    depth += 1
+                elif ch == ">":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    parts.append("".join(cur).strip())
+                    cur = []
+                    continue
+                cur.append(ch)
+            if cur:
+                parts.append("".join(cur).strip())
+            actual_types = []
+            for part in parts:
+                # Strip parameter name and default value (= ...)
+                p_clean = part.split("=")[0].strip()
+                # Last space separates type and param name
+                tokens = p_clean.rsplit(" ", 1)
+                t_str = tokens[0].strip()
+                if t_str.startswith("out ") or t_str.startswith("ref "):
+                    t_str = t_str[4:].strip()
+                actual_types.append(normalize_type(t_str))
+        if actual_types == norm_params:
+            return True
+    return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Verify TskAnalyzer hook signatures against Assembly-CSharp")
+    ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    ap.add_argument("--dll", default="", help="Path to Assembly-CSharp.dll (interop)")
+    ap.add_argument("--dump", default="", help="Path to TskDumper text dump")
+    args = ap.parse_args()
+
+    with open(args.manifest, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+
+    dump_map = None
+    dll_path = args.dll
+    if args.dump:
+        dump_map = inspect_dump_text(args.dump)
+    elif not dll_path:
+        # Auto-detect BepInEx/interop or ref-interop
+        work = os.path.dirname(SCRIPT_DIR)
+        root = os.path.dirname(work)
+        for cand in [
+            os.path.join(root, "BepInEx", "interop", "Assembly-CSharp.dll"),
+            os.path.join(work, "ref-interop", "Assembly-CSharp.dll"),
+        ]:
+            if os.path.exists(cand):
+                dll_path = cand
+                break
+
+    if not dump_map and (not dll_path or not os.path.exists(dll_path)):
+        print("[ERR] specify --dll <Assembly-CSharp.dll> or --dump <tsk_assembly_csharp.txt>")
+        return 2
+
+    ok = 0
+    missing = 0
+    cache: dict[str, list[str]] = {}
+
+    for h in manifest.get("hooks", []):
+        label = h["label"]
+        tname = h["type"]
+        mname = h["method"]
+        params = h.get("params", [])
+
+        if dump_map is not None:
+            lines = dump_map.get(tname, [])
+        else:
+            if tname not in cache:
+                cache[tname] = inspect_dll_type(dll_path, tname)
+            lines = cache[tname]
+
+        if method_matches(lines, mname, params):
+            print(f"[OK]      {label}")
+            ok += 1
+        else:
+            print(f"[MISSING] {label}")
+            missing += 1
+
+    print(f"SYMBOL_DIFF: ok={ok} missing={missing} total={ok + missing}")
+    return 0 if missing == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

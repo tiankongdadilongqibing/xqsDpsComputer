@@ -1,0 +1,35 @@
+# ---------------------------------------------------------------------------
+# Deny-by-default repository boundary (modeled after rlyehshoujotaix_cl / DpsMeter)
+# Nothing is tracked unless explicitly re-included below, so game assets,
+# BepInEx binaries, interop DLLs, runtime logs, and battle captures can never
+# accidentally enter a commit.
+# ---------------------------------------------------------------------------
+
+# --- root: deny every entry, then re-include tracked entry files ---
+/*
+!/.gitignore
+!/README.md
+!/TskAnalyzer-使用说明.txt
+!/tsk_replay.py
+!/_tskm_work/
+
+# --- _tskm_work: allow source, tests, solver, tools; keep heavy/derived dirs out ---
+/_tskm_work/*
+!/_tskm_work/src/
+!/_tskm_work/tests/
+!/_tskm_work/sim-solver/
+!/_tskm_work/tools/
+/_tskm_work/tests/_*
+
+# --- derived output / caches / binaries anywhere ---
+bin/
+obj/
+.vs/
+__pycache__/
+*.pyc
+*.pyo
+*.dll
+*.exe
+*.pdb
+*.zip
+*.bak

@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>BehaviorTests</AssemblyName>
+    <RootNamespace>BehaviorTests</RootNamespace>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <SrcRoot Condition="'$(SrcRoot)' == ''">..\..\src</SrcRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Pure game-free production sources: compiling them here guarantees zero Unity/IL2CPP leakage -->
+    <Compile Include="$(SrcRoot)\BuildInfo.cs" />
+    <Compile Include="$(SrcRoot)\Model\BattleRef.cs" />
+    <Compile Include="$(SrcRoot)\Model\BattleModels.cs" />
+    <Compile Include="$(SrcRoot)\Policy\CtTimelinePolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\DamageFormulaPolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\BuffCatalogPolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\ReconcilePolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\HudFormatPolicy.cs" />
+    <Compile Include="$(SrcRoot)\Runtime\AttackSnapshotBuffer.cs" />
+    <Compile Include="$(SrcRoot)\Runtime\BattleSessionStore.cs" />
+    <Compile Include="$(SrcRoot)\Output\JsonText.cs" />
+    <Compile Include="$(SrcRoot)\Output\JsonlSerializer.cs" />
+    <Compile Include="$(SrcRoot)\Output\AsyncJsonlWriter.cs" />
+  </ItemGroup>
+</Project>
