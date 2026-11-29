@@ -235,6 +235,36 @@ class ExAuditTests(unittest.TestCase):
         self.assertTrue(st2.infinite_hp)
         self.assertEqual(st2.allies[0].battle_atk(), 16898)
 
+    def test_negative_one_skill_id_matches_ex2_by_name_not_ex1(self) -> None:
+        # Regression: base EX1 & EX2 both carry id=-1 in battle_start; EX2 must match by skill_name, never EX1!
+        events = [
+            {
+                "type": "battle_start",
+                "battle_ref": "B-neg1-id",
+                "time_limit_ct": 30,
+                "allies": [
+                    {
+                        "slot": 0,
+                        "unit_id": 1091001,
+                        "name": "Rio",
+                        "skills": [
+                            {"id": -1, "name": "Impulse", "cost_ex": 90, "effects": [{"type": 100, "v1": 20000, "target": 2}]},
+                            {"id": -1, "name": "Lightning", "cost_ex": 180, "effects": [{"type": 414, "v1": 5000, "time": 20, "target": 2}]},
+                        ],
+                    }
+                ],
+            },
+            {"type": "action_commit", "seq": 1, "ct": 5, "command": "Attack", "actors": [0], "player_ex_before": 200},
+            {"type": "action_commit", "seq": 2, "ct": 5, "command": "Ex2", "actor_unit_id": 1091001, "actor_name": "Rio:Lightning", "skill_id": -1, "actual_ex_cost": 180, "player_ex_before": 200},
+            {"type": "damage_segment", "ct": 10, "attacker_is_player": True, "attacker_unit_id": 1091001, "hit_kind": "Skill", "damage": 1_000_000_000},
+            {"type": "battle_summary", "end_ct": 30},
+        ]
+        res = audit_ex_allocation(events)
+        entry = res["cast_ledger"][0]
+        self.assertEqual(entry["skill_name"], "Lightning")
+        # Must credit 414 Target (+50% independent F bracket) marginal buff damage > 0!
+        self.assertGreater(entry["buff_marginal_dmg"], 100_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()

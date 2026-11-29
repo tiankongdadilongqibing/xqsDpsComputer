@@ -25,14 +25,14 @@ from skill_interpreter import (
 
 
 def _match_skill_meta(start: dict, unit_id: int, skill_id: int, skill_name: str) -> Optional[dict]:
-    """Find skill metadata from battle_start by skill_id or (unit_id, skill_name)."""
+    """Find skill metadata from battle_start by positive skill_id or (unit_id, skill_name)."""
     for u in start.get("allies", []) or []:
         if unit_id and int(u.get("unit_id", 0)) != unit_id:
             continue
         for sk in u.get("skills", []) or []:
             if int(sk.get("cost_ex", -1)) < 0:
                 continue
-            if skill_id and int(sk.get("id", 0)) == skill_id:
+            if skill_id > 0 and int(sk.get("id", 0)) == skill_id:
                 return sk
             if skill_name and str(sk.get("name", "")) == skill_name:
                 return sk
