@@ -1,13 +1,15 @@
 """
 180-CT Beam Search optimal strategy solver for Twinkle Star Knights.
-Supports three optimization objectives:
-  - total_war    : Total War score (2000*log4(MaxDmg)^2 + 1000*log4(Overkill)^2) + clear bonus
-  - max_damage   : Maximum total & peak single-turn damage
-  - fastest_clear: Fastest kill (maximum remaining CT)
+Supports:
+  - Three optimization objectives: total_war | max_damage | fastest_clear
+  - Full Unison leader candidate enumeration (all arrived allies)
+  - 1CT loop continuity heuristic & EX overflow penalty
+  - Optional time_budget_ms and horizon_ct for sub-400ms live advisor (WP-3)
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -24,6 +26,7 @@ class BeamSearchResult:
     objective: str
     beam_width: int
     explored_nodes: int
+    elapsed_ms: float
     best_state: BattleState
     top_candidates: List[BattleState]
 
@@ -35,6 +38,13 @@ def evaluate_state(state: BattleState, objective: str) -> float:
     lose_penalty = -10_000_000.0 if state.result == "LOSE" else 0.0
     hp_progress = 1.0 - (state.enemy_hp / max(1, state.enemy_max_hp))
 
+    # 1CT loop continuity heuristic: reward allies positioned at 1 CT or with strong CT reduction
+    alive_allies = state.alive_allies()
+    one_ct_ready = sum(1 for u in alive_allies if not u.is_stun and u.ct_pos == 1)
+    ct_red_bonus = sum(max(0.0, u.ct_reduction_pct()) for u in alive_allies) * 25.0
+    loop_bonus = one_ct_ready * 1800.0 + ct_red_bonus
+    ex_overflow_penalty = state.total_ex_overflow * 18.0
+
     if objective == "fastest_clear":
         return (
             win_bonus
@@ -42,6 +52,8 @@ def evaluate_state(state: BattleState, objective: str) -> float:
             + (rem_ct * 20_000.0 if state.result == "WIN" else hp_progress * 1_000_000.0)
             + state.player_rush * 250.0
             + state.player_ex * 15.0
+            + loop_bonus
+            - ex_overflow_penalty
         )
 
     if objective == "max_damage":
@@ -51,12 +63,13 @@ def evaluate_state(state: BattleState, objective: str) -> float:
             + state.max_turn_damage * 1.5
             + state.player_rush * 500.0
             + state.player_ex * 40.0
+            + loop_bonus
+            - ex_overflow_penalty
         )
 
     # Default: total_war (総力戦)
     tw_score = state.total_war_score()
-    # Mid-fight potential: reward high ATK buffs, enemy debuffs, RUSH, EX bank, and stun alignment
-    atk_buff_potential = sum(u.atk_pct_sum() for u in state.alive_allies())
+    atk_buff_potential = sum(u.atk_pct_sum() for u in alive_allies)
     debuff_potential = sum(e.dmg_taken_up_pct() + e.named_debuff_pct() for e in state.alive_enemies())
     stun_potential = 15000.0 if any(e.is_stun for e in state.alive_enemies()) else 0.0
     return (
@@ -69,7 +82,9 @@ def evaluate_state(state: BattleState, objective: str) -> float:
         + atk_buff_potential * 30.0
         + debuff_potential * 60.0
         + stun_potential
+        + loop_bonus
         + rem_ct * 50.0
+        - ex_overflow_penalty
     )
 
 
@@ -80,23 +95,35 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
     if not arrived or not enemies:
         return []
 
-    # Target selection: prefer stunned enemy or boss/lowest HP enemy
     primary_target = min(enemies, key=lambda e: (0 if e.is_stun else 1, 0 if e.is_boss else 1, e.slot))
     leader = arrived[0]
 
     candidates: List[ActionDecision] = []
 
-    # 1. Pure Attack (Normal only, conserve EX)
-    candidates.append(
-        ActionDecision(
-            ct=state.ct,
-            kind="ATTACK",
-            leader_slot=leader.slot,
-            target_slot=primary_target.slot,
-            ex_choices={u.slot: 0 for u in arrived},
-            note="Normal(save EX)",
+    # 1. Pure Attack (Normal only, conserve EX) — enumerate all arrived allies as leader in Unison
+    if len(arrived) == 1:
+        candidates.append(
+            ActionDecision(
+                ct=state.ct,
+                kind="ATTACK",
+                leader_slot=leader.slot,
+                target_slot=primary_target.slot,
+                ex_choices={leader.slot: 0},
+                note="Normal(save EX)",
+            )
         )
-    )
+    else:
+        for ldr in arrived:
+            candidates.append(
+                ActionDecision(
+                    ct=state.ct,
+                    kind="ATTACK",
+                    leader_slot=ldr.slot,
+                    target_slot=primary_target.slot,
+                    ex_choices={u.slot: 0 for u in arrived},
+                    note=f"Unison-Normal(L={ldr.name})",
+                )
+            )
 
     # 2. Attack + EX options
     if len(arrived) == 1:
@@ -124,9 +151,7 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
                 )
             )
     else:
-        # Unison: explore leader choice (best damage/support) + key EX combinations within EX budget
-        # Build greedy EX combo options: (a) all EX1 affordable, (b) all EX2 affordable,
-        # (c) support buffs first -> carry EX2 burst
+        # Unison: explore ALL arrived allies as leader + key EX combinations within EX budget
         ex_combos: List[Tuple[str, Dict[int, int]]] = []
 
         # Combo A: maximize EX2 from left to right
@@ -144,7 +169,7 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
         if any(v > 0 for v in combo_ex2.values()):
             ex_combos.append(("Unison-MaxEX2", combo_ex2))
 
-        # Combo B: all EX1 (cheaper buffs / pull)
+        # Combo B: all EX1 (cheaper buffs / pull forward for 1CT loop)
         rem_ex = state.player_ex
         combo_ex1: Dict[int, int] = {}
         for u in arrived:
@@ -156,7 +181,7 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
         if any(v > 0 for v in combo_ex1.values()) and combo_ex1 != combo_ex2:
             ex_combos.append(("Unison-EX1", combo_ex1))
 
-        # Combo C: highest-ATK unit uses EX2, others buff with EX1 if affordable
+        # Combo C: highest-ATK carry uses EX2, others buff/pull with EX1 if affordable
         carry = max(arrived, key=lambda u: u.battle_atk())
         rem_ex = state.player_ex
         combo_burst: Dict[int, int] = {u.slot: 0 for u in arrived}
@@ -172,12 +197,8 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
         if any(v > 0 for v in combo_burst.values()) and combo_burst not in (combo_ex1, combo_ex2):
             ex_combos.append(("Unison-BuffThenBurst", combo_burst))
 
-        # Try leader = first arrived or highest-ATK carry (leader acts FIRST in Unison!)
-        leader_options = [arrived[0]]
-        if carry.slot != arrived[0].slot:
-            leader_options.append(carry)
-
-        for ldr in leader_options:
+        # Enumerate ALL arrived allies as Unison leader (affects Unison attribute compat & break-before-burst order!)
+        for ldr in arrived:
             for tag, combo in ex_combos:
                 candidates.append(
                     ActionDecision(
@@ -225,6 +246,7 @@ def _state_signature(s: BattleState) -> tuple:
     """Coarse deduplication key to keep beam diverse without wasting slots on identical states."""
     return (
         s.ct,
+        s.wave,
         s.enemy_hp // 1000,
         s.player_ex // 10,
         s.player_rush // 5,
@@ -239,8 +261,15 @@ def run_beam_search(
     beam_width: int = 24,
     max_decisions: int = 45,
     base_ct_mode: str = "avg",
+    time_budget_ms: Optional[float] = None,
+    horizon_ct: Optional[int] = None,
 ) -> BeamSearchResult:
+    t0 = time.perf_counter()
+    deadline = (t0 + time_budget_ms / 1000.0) if time_budget_ms is not None and time_budget_ms > 0 else None
+
     root = initial_state.clone()
+    if horizon_ct is not None and horizon_ct > 0:
+        root.max_ct = min(root.max_ct, root.ct + horizon_ct)
     step_until_player_decision(root, base_ct_mode=base_ct_mode)
 
     beam: List[BattleState] = [root]
@@ -248,10 +277,15 @@ def run_beam_search(
     explored = 1
 
     for _depth in range(max_decisions):
+        if deadline is not None and time.perf_counter() >= deadline:
+            break
+
         next_pool: List[BattleState] = []
         seen = set()
 
         for st in beam:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             if st.done:
                 finished.append(st)
                 continue
@@ -262,6 +296,8 @@ def run_beam_search(
                 continue
 
             for dec in decisions:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    break
                 child = st.clone()
                 apply_player_decision(child, dec, recorded_base_cts=recorded_base_cts, base_ct_mode=base_ct_mode)
                 step_until_player_decision(child, base_ct_mode=base_ct_mode)
@@ -282,10 +318,12 @@ def run_beam_search(
     all_candidates = finished + beam
     all_candidates.sort(key=lambda s: evaluate_state(s, objective), reverse=True)
     best = all_candidates[0] if all_candidates else root
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return BeamSearchResult(
         objective=objective,
         beam_width=beam_width,
         explored_nodes=explored,
+        elapsed_ms=round(elapsed_ms, 2),
         best_state=best,
         top_candidates=all_candidates[:5],
     )
