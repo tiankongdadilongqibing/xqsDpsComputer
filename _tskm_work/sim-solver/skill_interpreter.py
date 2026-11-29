@@ -17,8 +17,8 @@ ATK_UP_TYPES: Set[int] = {
     300, 320, 325, 336, 337, 340, 349, 360, 362, 363,
     378, 380, 381, 389, 397, 30003, 30009, 30027, 30035, 30036, 30037,
 }
-CRIT_RATE_TYPES: Set[int] = {301, 321, 341, 385, 399}
-CRIT_DMG_TYPES: Set[int] = {357, 366, 373, 374, 382, 398, 30000, 30001, 30007, 30042, 30060, 2001, 2021}
+CRIT_RATE_TYPES: Set[int] = {301, 321, 341, 385, 399, 30052}
+CRIT_DMG_TYPES: Set[int] = {357, 366, 373, 374, 382, 398, 30000, 30001, 30007, 30042, 30060, 2001, 2021, 3006}
 CT_RED_TYPES: Set[int] = {302, 322, 327, 342, 388, 390, 394, 30002}
 WEIGHT_UP_TYPES: Set[int] = {303, 323, 328}
 DMG_TAKEN_DOWN_TYPES: Set[int] = {304, 324, 329, 344}
@@ -51,7 +51,7 @@ STUN_GAUGE_DOWN_TYPES: Set[int] = {732}
 OVERWRITE_FORM_TYPES: Set[int] = {703, 707}
 STACK_LEVEL_TYPES: Set[int] = {746, 747, 751, 752}
 SUB_RACE_TYPE: int = 377
-META_PASSTHROUGH_TYPES: Set[int] = {376, 377, 702, 716, 749, 750, 900, 918, 2012, 3005, 3006, 30006, 30008}
+META_PASSTHROUGH_TYPES: Set[int] = {376, 377, 702, 716, 749, 750, 900, 918, 2012, 3005, 30006, 30008}
 
 ALL_KNOWN_EFFECT_TYPES: Set[int] = (
     ATK_UP_TYPES
@@ -203,6 +203,9 @@ def compute_dynamic_effect_pct(
     caster_stack_level: int = 0,
 ) -> float:
     """Generic dynamic scaling for bitmask-count and stack-level buff/debuff opcodes (0.01% units -> %)."""
+    if effect_type == 380:  # Stage/stepped ATK+ (v1 base, v2 step, v3 cap; e.g. 1800/200/30000 -> 300%)
+        raw = v3 if v3 > v1 else v1
+        return float(raw) / 100.0
     if effect_type == 447:  # DmgUpExplosionLv / generic stack-scaled vulnerability
         raw = v1 + v2 * max(0, caster_stack_level)
         if v3 > 0 and raw > v3:

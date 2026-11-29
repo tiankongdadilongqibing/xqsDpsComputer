@@ -71,6 +71,7 @@ class LoadedUnit:
     passive_adv_dmg_pct: float = 0.0
     passive_stun_dmg_pct: float = 0.0
     sub_races: List[int] = field(default_factory=list)
+    initial_buffs: List[Tuple[int, float, int]] = field(default_factory=list)
     active_skills: List[LoadedSkill] = field(default_factory=list)
     passive_skills: List[LoadedSkill] = field(default_factory=list)
 
@@ -110,6 +111,7 @@ class LoadedRoster:
     rocket_start_advance: int
     player_team_max_hp: int
     player_init_ex: int
+    infinite_hp: bool = False
     allies: List[LoadedUnit] = field(default_factory=list)
     sisters: List[LoadedSister] = field(default_factory=list)
     waves: List[LoadedWave] = field(default_factory=list)
@@ -394,6 +396,7 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
 
         by_unit_p = {u.slot: u for u in roster.allies}
         by_unit_e = {u.slot: u for u in (roster.waves[0].enemies if roster.waves else [])}
+        # Pass 1: hydrate base stats, CT positions, boss flags, and SubRace=377
         for tu in first_tick.get("units", []):
             slot = int(tu.get("slot", -1))
             tgt = by_unit_p.get(slot) if tu.get("is_player", True) else by_unit_e.get(slot)
@@ -413,12 +416,61 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
                     if sr not in tgt.sub_races:
                         tgt.sub_races.append(sr)
 
+        # Pass 2: hydrate all battle-start/equipment/sister/passive initial buffs from AfterQTE tick
+        party_n = max(1, len(roster.allies))
+        for tu in first_tick.get("units", []):
+            slot = int(tu.get("slot", -1))
+            tgt = by_unit_p.get(slot) if tu.get("is_player", True) else by_unit_e.get(slot)
+            if tgt is None:
+                continue
+            adv_from_tick = 0.0
+            stun_from_tick = 0.0
+            for tb in tu.get("buffs", []) or []:
+                btype = int(tb.get("type", 0) or 0)
+                if btype in (0, 377, 900, 918):
+                    continue
+                rem_ct = int(tb.get("rem_ct", 9999) or 9999)
+                eff_val = int(tb.get("eff_val", 0) or 0)
+                raw_val = int(tb.get("val", 0) or 0)
+                if eff_val > 0:
+                    val_pct = float(eff_val) / 100.0
+                elif btype in (30009, 426, 30007, 30052):
+                    val_pct = float(raw_val * party_n) / 100.0
+                else:
+                    val_pct = float(raw_val) / 100.0
+                if btype in (2000, 3003):
+                    adv_from_tick += val_pct
+                elif btype in (3004, 30013):
+                    stun_from_tick += val_pct
+                elif val_pct != 0.0 or btype == 30043:
+                    tgt.initial_buffs.append((btype, val_pct, rem_ct))
+            if adv_from_tick > tgt.passive_adv_dmg_pct:
+                tgt.passive_adv_dmg_pct = adv_from_tick
+            if stun_from_tick > tgt.passive_stun_dmg_pct:
+                tgt.passive_stun_dmg_pct = stun_from_tick
+
         for tsis in first_tick.get("sisters", []):
             sslot = int(tsis.get("slot", -1))
             if 0 <= sslot < len(roster.sisters):
                 roster.sisters[sslot].init_gauge = int(tsis.get("gauge_now", roster.sisters[sslot].init_gauge))
     else:
         warnings.append("no tick_snapshot found in log; initial CT positions estimated from init_min_wt")
+
+    # Auto-detect infinite-HP damage-race stages (e.g., 30CT boss where player deals > enemy_max_hp without WIN)
+    summary = next((e for e in reversed(events) if e.get("type") == "battle_summary"), None)
+    logged_dmg = int((summary or {}).get("total_player_damage", 0) or 0)
+    if logged_dmg <= 0:
+        logged_dmg = sum(
+            int(e.get("damage", 0) or 0)
+            for e in events
+            if e.get("type") == "damage_segment" and e.get("attacker_is_player", True)
+        )
+    w0_max_hp = roster.waves[0].enemy_team_max_hp if roster.waves else 0
+    if w0_max_hp > 0:
+        if (summary and str(summary.get("result", "")) == "END" and logged_dmg > w0_max_hp * 1.05) or (
+            roster.time_limit_ct <= 30 and w0_max_hp >= 500_000_000 and len(roster.waves) == 1
+        ):
+            roster.infinite_hp = True
 
     if not api_map:
         warnings.append("no api_sync events in log; using battle_start + tick_snapshot values directly")

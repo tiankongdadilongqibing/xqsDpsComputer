@@ -135,15 +135,39 @@ def extract_actual_decisions(events: List[dict]) -> List[ActionDecision]:
         ct = int(c.get("ct", 0))
         ldr = int(c.get("leader_slot", 0))
         tgt = int(c.get("target_slot", 0))
+        actors = [int(a) for a in (c.get("actors", []) or []) if isinstance(a, int)]
+        ret_cts = [int(r) for r in (c.get("return_ct", []) or []) if isinstance(r, int) and r > 0]
         if cmd in ("Attack", "Charge", "Unison"):
             kind = "ATTACK" if cmd == "Attack" else ("CHARGE" if cmd == "Charge" else "UNISON_WAIT")
-            decisions.append(ActionDecision(ct=ct, kind=kind, leader_slot=ldr, target_slot=tgt, ex_choices={}))
+            dec = ActionDecision(ct=ct, kind=kind, leader_slot=ldr, target_slot=tgt, ex_choices={}, logged_actors=actors)
+            if actors and len(ret_cts) == len(actors):
+                for sl, rc in zip(actors, ret_cts):
+                    dec.recorded_return_cts[sl] = rc
+            decisions.append(dec)
         elif cmd in ("Ex1", "Ex2"):
             ex_idx = 2 if cmd == "Ex2" else 1
+            sid = int(c.get("skill_id", 0) or 0)
+            aname = str(c.get("actor_name", "") or "")
+            sname = aname.split(":", 1)[1].strip() if ":" in aname else ""
+            acost = c.get("actual_ex_cost")
             if decisions and decisions[-1].kind == "ATTACK" and abs(decisions[-1].ct - ct) <= 1:
-                decisions[-1].ex_choices[ldr] = ex_idx
+                dec = decisions[-1]
             else:
-                decisions.append(ActionDecision(ct=ct, kind="ATTACK", leader_slot=ldr, target_slot=tgt, ex_choices={ldr: ex_idx}))
+                dec = ActionDecision(ct=ct, kind="ATTACK", leader_slot=ldr, target_slot=tgt, ex_choices={}, logged_actors=actors)
+                decisions.append(dec)
+            dec.ex_choices[ldr] = ex_idx
+            if sid > 0:
+                dec.ex_skill_ids[ldr] = sid
+            if sname:
+                dec.ex_skill_names[ldr] = sname
+            if acost is not None and int(acost) >= 0:
+                dec.ex_costs[ldr] = int(acost)
+            # Attach return_ct recorded on the trailing Ex commit when it matches the turn's actors
+            if ret_cts and dec.logged_actors and len(ret_cts) == len(dec.logged_actors):
+                for sl, rc in zip(dec.logged_actors, ret_cts):
+                    dec.recorded_return_cts[sl] = rc
+            elif len(ret_cts) == 1 and len(dec.logged_actors) <= 1:
+                dec.recorded_return_cts[ldr] = ret_cts[0]
     return decisions
 
 

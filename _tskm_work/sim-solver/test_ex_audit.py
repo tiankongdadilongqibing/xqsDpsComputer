@@ -173,6 +173,68 @@ class ExAuditTests(unittest.TestCase):
         pct_426 = compute_dynamic_effect_pct(426, 1000, 2, 1, [u0, u1])
         self.assertAlmostEqual(pct_426, 20.0, places=3)
 
+    def test_infinite_hp_unison_wait_and_initial_buff_hydration(self) -> None:
+        from engine import build_state_from_roster, step_until_player_decision
+        from roster_loader import load_roster_from_events
+
+        # 1. UNISON_WAIT holds P0 (ct=1) until P1 (ct=4) arrives, logging wait_start_ct=1
+        p0 = SimUnit(slot=0, is_player=True, unit_id=1, name="Fast", base_atk=4000, ct_pos=1)
+        p1 = SimUnit(slot=1, is_player=True, unit_id=2, name="Mid", base_atk=4000, ct_pos=4)
+        en = SimUnit(slot=0, is_player=False, unit_id=99, name="Dummy", base_atk=100, ct_pos=25)
+        st = BattleState(ct=0, max_ct=30, enemy_hp=5000, enemy_max_hp=5000, infinite_hp=True, allies=[p0, p1], enemies=[en])
+        step_until_player_decision(st)
+        self.assertEqual(st.ct, 1)
+        self.assertEqual([u.slot for u in st.arrived_allies()], [0])
+        apply_player_decision(st, ActionDecision(ct=1, kind="UNISON_WAIT", leader_slot=0, target_slot=0))
+        self.assertEqual(st.ct, 4)
+        self.assertEqual(st.history[0].ct, 1)
+        self.assertEqual([u.slot for u in st.arrived_allies()], [0, 1])
+
+        # 2. infinite_hp does not terminate with WIN when damage exceeds enemy_max_hp
+        apply_player_decision(st, ActionDecision(ct=4, kind="ATTACK", leader_slot=0, target_slot=0))
+        self.assertGreater(st.total_player_damage, 5000)
+        self.assertFalse(st.done)
+        self.assertEqual(st.enemy_hp, 1)
+
+        # 3. AfterQTE initial_buffs hydration reproduces exact battle_atk
+        events = [
+            {
+                "type": "battle_start",
+                "battle_ref": "B-hydrate-1",
+                "time_limit_ct": 30,
+                "allies": [{"slot": 0, "unit_id": 1001, "name": "Hero", "atk": 4062, "skills": []}],
+                "enemies": [{"slot": 0, "unit_id": 9001, "name": "Boss", "hp": 1_000_000_000, "atk": 100}],
+            },
+            {
+                "type": "tick_snapshot",
+                "ct": 0,
+                "phase": "AfterQTE",
+                "player_team": {"ex": 400, "max_hp": 50000},
+                "enemy_team": {"hp": 1_000_000_000, "max_hp": 1_000_000_000},
+                "units": [
+                    {
+                        "slot": 0,
+                        "is_player": True,
+                        "ct_pos": 1,
+                        "base_atk": 4062,
+                        "battle_atk": 16898,
+                        "buffs": [
+                            {"type": 300, "val": 1600, "rem_ct": 9999},
+                            {"type": 300, "val": 10000, "rem_ct": 9999},
+                            {"type": 300, "val": 10000, "rem_ct": 9999},
+                            {"type": 30009, "val": 10000, "rem_ct": 9999},
+                        ],
+                    }
+                ],
+            },
+            {"type": "battle_summary", "result": "END", "total_player_damage": 2_000_000_000},
+        ]
+        roster = load_roster_from_events(events)
+        self.assertTrue(roster.infinite_hp)
+        st2 = build_state_from_roster(roster)
+        self.assertTrue(st2.infinite_hp)
+        self.assertEqual(st2.allies[0].battle_atk(), 16898)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -295,6 +295,12 @@ class ActionDecision:
     target_slot: int
     ex_choices: Dict[int, int] = field(default_factory=dict)  # unit slot -> 0(none) | 1(EX1) | 2(EX2)
     note: str = ""
+    # Optional replay-only telemetry (empty during Beam Search)
+    ex_skill_ids: Dict[int, int] = field(default_factory=dict)
+    ex_skill_names: Dict[int, str] = field(default_factory=dict)
+    ex_costs: Dict[int, int] = field(default_factory=dict)
+    recorded_return_cts: Dict[int, int] = field(default_factory=dict)
+    logged_actors: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -338,6 +344,7 @@ class BattleState:
     player_overheal: int = 0
     enemy_hp: int = 1000000
     enemy_max_hp: int = 1000000
+    infinite_hp: bool = False
     player_ex: int = 200
     enemy_ex: int = 0
     player_rush: int = 0
@@ -376,6 +383,7 @@ class BattleState:
             player_overheal=self.player_overheal,
             enemy_hp=self.enemy_hp,
             enemy_max_hp=self.enemy_max_hp,
+            infinite_hp=self.infinite_hp,
             player_ex=self.player_ex,
             enemy_ex=self.enemy_ex,
             player_rush=self.player_rush,
@@ -484,7 +492,7 @@ def sample_base_ct(
 def advance_to_next_event(state: BattleState) -> None:
     """Advance discrete CT ticks (1 CT = 1 Tick) until at least one unit arrives at 0 CT or battle ends."""
     while not state.done:
-        if state.enemy_hp <= 0:
+        if not state.infinite_hp and state.enemy_hp <= 0:
             if not _try_advance_wave(state):
                 return
         if state.player_hp <= 0:
@@ -657,6 +665,11 @@ def _apply_enemy_damage(state: BattleState, dmg: int) -> None:
     state.total_player_damage += dmg
     if dmg > state.max_single_hit:
         state.max_single_hit = dmg
+    if state.infinite_hp:
+        if state.total_player_damage > state.enemy_max_hp:
+            state.overkill_damage = state.total_player_damage - state.enemy_max_hp
+        state.enemy_hp = max(1, state.enemy_hp - dmg)
+        return
     if state.enemy_hp > 0:
         if dmg > state.enemy_hp:
             ok = dmg - state.enemy_hp
@@ -895,28 +908,38 @@ def apply_player_decision(
     }
 
     if decision.kind == "UNISON_WAIT":
+        wait_start_ct = state.ct
+        waiting_slots = {u.slot for u in arrived}
         for u in arrived:
             u.is_waiting_unison = True
-        state.ct += 1
-        for u in state.allies + state.enemies:
-            if u.dead or u.is_waiting_unison:
-                continue
-            if u.is_stun:
-                u.stun_wt -= 1
-                if u.stun_wt <= 0:
-                    u.is_stun = False
-                    u.stun_wt = 0
-            elif u.ct_pos > 0:
-                u.ct_pos -= 1
-            expired = u.tick_buffs()
-            if u.is_player and expired:
-                for b in expired:
-                    state.recent_expirations.append((state.ct, u.slot, b.skill_type, b.value))
+        # Hold waiting allies at 0 CT until the next non-waiting ally arrives, an enemy arrives, or max_ct
+        while state.ct < state.max_ct:
+            state.ct += 1
+            for u in state.allies + state.enemies:
+                if u.dead or u.is_waiting_unison:
+                    continue
+                if u.is_stun:
+                    u.stun_wt -= 1
+                    if u.stun_wt <= 0:
+                        u.is_stun = False
+                        u.stun_wt = 0
+                elif u.ct_pos > 0:
+                    u.ct_pos -= 1
+                expired = u.tick_buffs()
+                if u.is_player and expired:
+                    for b in expired:
+                        state.recent_expirations.append((state.ct, u.slot, b.skill_type, b.value))
+            new_ally = any(
+                not u.dead and not u.is_stun and u.ct_pos <= 0 and u.slot not in waiting_slots
+                for u in state.allies
+            )
+            if new_ally or state.arrived_enemies():
+                break
         for u in arrived:
             u.is_waiting_unison = False
         state.history.append(
             SimStepLog(
-                ct=state.ct,
+                ct=wait_start_ct,
                 decision=decision,
                 damage_dealt=0,
                 rush_after=state.player_rush,
@@ -1012,22 +1035,41 @@ def apply_player_decision(
         divisor = EX_DIVISORS.get("charged_attack", 3.0) if actor.is_charge else EX_DIVISORS.get("normal", 3.75)
         step_ex_overflow += _add_player_ex(state, compute_ex_gain(actor.ex_rate, actor.ex_rate_buff_sum(), divisor))
 
-        # 2. Optional EX1 / EX2 (uses active_ex_skills() for generic Specific/OverWrite support)
+        # 2. Optional EX1 / EX2 (uses exact recorded skill when replaying, else active_ex_skills())
         ex_choice = decision.ex_choices.get(actor.slot, 0)
         act_skills = actor.active_ex_skills()
-        if ex_choice > 0 and act_skills:
+        if ex_choice > 0 and (act_skills or actor.specific_skills):
             chosen_skill = None
-            if ex_choice == 2 and len(act_skills) >= 2 and state.player_ex >= act_skills[1].cost_ex:
-                chosen_skill = act_skills[1]
-            elif len(act_skills) >= 1 and state.player_ex >= act_skills[0].cost_ex:
-                chosen_skill = act_skills[0]
+            rec_sid = decision.ex_skill_ids.get(actor.slot, 0)
+            rec_sname = decision.ex_skill_names.get(actor.slot, "")
+            rec_cost = decision.ex_costs.get(actor.slot)
+            all_cand = list(actor.skills) + list(actor.specific_skills)
+            if rec_sid > 0:
+                chosen_skill = next((s for s in all_cand if s.skill_id == rec_sid), None)
+            if chosen_skill is None and rec_sname:
+                chosen_skill = next((s for s in all_cand if s.name and (s.name == rec_sname or rec_sname.endswith(s.name))), None)
+            if chosen_skill is None:
+                if ex_choice == 2 and len(act_skills) >= 2:
+                    chosen_skill = act_skills[1]
+                elif len(act_skills) >= 1:
+                    chosen_skill = act_skills[0]
             if chosen_skill is not None:
-                ex_dmg, ovf = _execute_ex_skill(state, actor, chosen_skill, target, ordered, segs)
-                turn_dmg += ex_dmg
-                step_ex_overflow += ovf
-                # After firing a Specific/OverWrite skill, exit awakening form if no persistent trigger
-                if actor.is_awakening and chosen_skill in actor.specific_skills:
-                    actor.is_awakening = False
+                eff_cost = int(rec_cost) if rec_cost is not None and rec_cost >= 0 else chosen_skill.cost_ex
+                if state.player_ex >= eff_cost:
+                    if eff_cost != chosen_skill.cost_ex:
+                        chosen_skill = SimSkill(
+                            skill_id=chosen_skill.skill_id,
+                            name=chosen_skill.name,
+                            cost_ex=eff_cost,
+                            cool_time=chosen_skill.cool_time,
+                            effects=chosen_skill.effects,
+                        )
+                    ex_dmg, ovf = _execute_ex_skill(state, actor, chosen_skill, target, ordered, segs)
+                    turn_dmg += ex_dmg
+                    step_ex_overflow += ovf
+                    # After firing a Specific/OverWrite skill, exit awakening form if no persistent trigger
+                    if actor.is_awakening and chosen_skill in actor.specific_skills:
+                        actor.is_awakening = False
 
         actor.is_charge = False
 
@@ -1094,10 +1136,16 @@ def apply_player_decision(
             ukb = compute_unison_knockback(uni_count, compat, en.weight, en.weight_mod_pct(), len(alive_e))
             en.ct_pos = clamp_ct(en.ct_pos + ukb)
 
-    # 4. Return CT for all acted allies (deterministic recorded return_ct takes precedence when replaying)
+    # 4. Return CT for all acted allies (per-actor recorded return_ct takes precedence when replaying)
     ret_map = {}
     for actor in ordered:
-        if recorded_return_cts and state.return_ct_cursor < len(recorded_return_cts):
+        if actor.slot in decision.recorded_return_cts:
+            actor.ct_pos = clamp_ct(decision.recorded_return_cts[actor.slot])
+            if recorded_return_cts and state.return_ct_cursor < len(recorded_return_cts):
+                state.return_ct_cursor += 1
+            if recorded_base_cts and state.rng_cursor < len(recorded_base_cts):
+                state.rng_cursor += 1
+        elif recorded_return_cts and state.return_ct_cursor < len(recorded_return_cts):
             actor.ct_pos = clamp_ct(recorded_return_cts[state.return_ct_cursor])
             state.return_ct_cursor += 1
             if recorded_base_cts and state.rng_cursor < len(recorded_base_cts):
@@ -1110,7 +1158,7 @@ def apply_player_decision(
     if turn_dmg > state.max_turn_damage:
         state.max_turn_damage = turn_dmg
 
-    if state.enemy_hp <= 0:
+    if not state.infinite_hp and state.enemy_hp <= 0:
         _try_advance_wave(state)
 
     state.history.append(
@@ -1243,6 +1291,7 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
         sub_races=list(getattr(lu, "sub_races", [])),
         skills=base_skills,
         specific_skills=spec_skills,
+        buffs=[SimBuff(skill_type=bt, value=bv, rem_ct=br) for bt, bv, br in getattr(lu, "initial_buffs", [])],
     )
 
 
@@ -1285,6 +1334,7 @@ def build_state_from_roster(roster: LoadedRoster, overrides: Optional[Dict[int, 
         player_max_hp=roster.player_team_max_hp,
         enemy_hp=w0.enemy_hp,
         enemy_max_hp=w0.enemy_max_hp,
+        infinite_hp=getattr(roster, "infinite_hp", False),
         player_ex=roster.player_init_ex,
         enemy_ex=w0.enemy_base_ex,
         enemy_stun_gauge=w0.enemy_stun_gauge,
