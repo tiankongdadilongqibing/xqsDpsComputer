@@ -1,29 +1,67 @@
 """
 Exact Python mirror of TskAnalyzer C# Policy/CtTimelinePolicy.cs and Policy/DamageFormulaPolicy.cs.
-Both implementations are cross-checked against shared Golden Battle JSONL logs to guarantee < 0.1% drift.
+Loads shared battle constants from schemas/mechanics_constants.json so C# BehaviorTests
+and Python sim-solver share a single source of truth.
 """
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from dataclasses import dataclass
-from typing import Iterable, List
+from typing import Dict, List
 
-VISIBLE_TRACK_MAX_CT = 22
-HARD_TRACK_MAX_CT = 30
-RETURN_CT_FLOOR = 5
-PULL_FORWARD_MIN_CT = 1
-UNISON_CHARGE_MIN_CT = 1
-RUMBLE_WINNER_RETREAT_CT = 3
-DEF_ROLE_WEIGHT = 80
-DEFAULT_ALLY_WEIGHT = 30
-NORMAL_ATTACK_BASE_KB = 5
 
-STANDARD_RUSH_CAP = 101
-OVER_RUSH_CAP = 300
-EX_GAUGE_CAP = 400
-EX_RATE_BUFF_CAP = 300
-EXPECTED_ROLL = 1.005
+def _load_constants() -> dict:
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "..", "..", "schemas", "mechanics_constants.json"),
+        os.path.join(here, "schemas", "mechanics_constants.json"),
+    ]
+    for path in candidates:
+        norm = os.path.normpath(path)
+        if os.path.exists(norm):
+            with open(norm, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+    raise FileNotFoundError(
+        "schemas/mechanics_constants.json not found relative to sim-solver/mechanics.py"
+    )
+
+
+CONSTANTS = _load_constants()
+
+VISIBLE_TRACK_MAX_CT: int = int(CONSTANTS["ct"]["visible_track_max"])
+HARD_TRACK_MAX_CT: int = int(CONSTANTS["ct"]["hard_track_max"])
+RETURN_CT_FLOOR: int = int(CONSTANTS["ct"]["return_ct_floor"])
+PULL_FORWARD_MIN_CT: int = int(CONSTANTS["ct"]["pull_forward_min"])
+UNISON_CHARGE_MIN_CT: int = int(CONSTANTS["ct"]["unison_charge_min"])
+RUMBLE_WINNER_RETREAT_CT: int = int(CONSTANTS["ct"]["rumble_winner_retreat"])
+CHARGE_BASE_CT: Dict[str, int] = {k: int(v) for k, v in CONSTANTS["ct"]["charge_base_ct"].items()}
+
+DEF_ROLE_WEIGHT: int = int(CONSTANTS["knockback"]["def_role_weight"])
+DEFAULT_ALLY_WEIGHT: int = int(CONSTANTS["knockback"]["default_ally_weight"])
+NORMAL_ATTACK_BASE_KB: int = int(CONSTANTS["knockback"]["normal_attack_base_kb"])
+KB_ENEMY_COUNT_MOD: Dict[int, float] = {int(k): float(v) for k, v in CONSTANTS["knockback"]["enemy_count_mod"].items()}
+
+STANDARD_RUSH_CAP: int = int(CONSTANTS["rush"]["standard_cap"])
+OVER_RUSH_CAP: int = int(CONSTANTS["rush"]["over_rush_cap"])
+OVER_RUSH_EXTRA_PCT: float = float(CONSTANTS["rush"]["over_rush_extra_pct"])
+
+EX_GAUGE_CAP: int = int(CONSTANTS["ex"]["gauge_cap"])
+EX_RATE_BUFF_CAP: int = int(CONSTANTS["ex"]["rate_buff_cap"])
+EX_UNISON_PER_UNIT: int = int(CONSTANTS["ex"]["unison_per_unit"])
+EX_DIVISORS: Dict[str, float] = {k: float(v) for k, v in CONSTANTS["ex"]["divisors"].items()}
+
+EXPECTED_ROLL: float = float(CONSTANTS["damage"]["expected_random_roll"])
+UNISON_PARTY_MOD: Dict[int, float] = {int(k): float(v) for k, v in CONSTANTS["damage"]["unison_party_mod"].items()}
+RUMBLE_PARTY_MOD: Dict[int, float] = {int(k): float(v) for k, v in CONSTANTS["damage"]["rumble_party_mod"].items()}
+TOTAL_WAR_MAX_DMG_COEFF: float = float(CONSTANTS["damage"]["total_war_max_dmg_coeff"])
+TOTAL_WAR_OVERKILL_COEFF: float = float(CONSTANTS["damage"]["total_war_overkill_coeff"])
+
+STUN_DECAY_MOB: List[int] = [int(x) for x in CONSTANTS["stun_decay"]["mob"]]
+STUN_DECAY_BOSS: List[int] = [int(x) for x in CONSTANTS["stun_decay"]["boss"]]
+NAMED_DEBUFFS_PCT: Dict[str, float] = {k: float(v) for k, v in CONSTANTS["named_debuffs_pct"].items()}
 
 
 def clamp_ct(ct: int) -> int:
@@ -52,6 +90,10 @@ def apply_forced_push_back(current_ct: int, push_amount: int) -> int:
     if push_amount <= 0:
         return clamp_ct(current_ct)
     return clamp_ct(current_ct + push_amount)
+
+
+def default_charge_ct_for_role(role_code: str) -> int:
+    return CHARGE_BASE_CT.get((role_code or "").upper(), CHARGE_BASE_CT.get("ATK", 9))
 
 
 def compute_charge_retreat_ct(charge_cts: List[int], charge_ct_red_pct: float = 0.0) -> int:
@@ -85,24 +127,15 @@ def compute_unison_knockback(
     alive_enemies: int,
 ) -> int:
     single = compute_knockback(unison_count, compatibility, target_base_weight, weight_mod_pct, False)
-    if alive_enemies >= 5:
-        mod = 0.2
-    elif alive_enemies == 4:
-        mod = 0.3
-    elif alive_enemies == 3:
-        mod = 0.5
-    elif alive_enemies == 2:
-        mod = 0.7
-    else:
-        mod = 1.0
+    key = 5 if alive_enemies >= 5 else (1 if alive_enemies <= 1 else alive_enemies)
+    mod = KB_ENEMY_COUNT_MOD.get(key, 1.0)
     return math.ceil(single * mod - 1e-9)
 
 
 def compute_stun_duration_ct(is_boss: bool, stun_occurrence_index: int) -> int:
-    idx = max(0, min(2, stun_occurrence_index))
-    if is_boss:
-        return (20, 16, 12)[idx]
-    return (25, 20, 15)[idx]
+    table = STUN_DECAY_BOSS if is_boss else STUN_DECAY_MOB
+    idx = max(0, min(len(table) - 1, stun_occurrence_index))
+    return table[idx]
 
 
 def compute_battle_atk(stage_base_atk: float, atk_pct_sum: float, is_charging: bool, flat_atk: int = 0) -> int:
@@ -123,7 +156,7 @@ def compute_rush_multiplier(rush_count: int, rush_cap: int = STANDARD_RUSH_CAP, 
     if r > STANDARD_RUSH_CAP and cap > STANDARD_RUSH_CAP:
         over_steps = r - STANDARD_RUSH_CAP
         max_over = OVER_RUSH_CAP - STANDARD_RUSH_CAP
-        pct += 134.0 * (over_steps / max_over)
+        pct += OVER_RUSH_EXTRA_PCT * (over_steps / max_over)
     pct += extra_rush_pct
     return 1.0 + pct / 100.0
 
@@ -188,11 +221,15 @@ def compute_damage(battle_atk: float, brackets: DamageBrackets, roll: float = EX
 
 
 def unison_party_mod(count: int) -> float:
-    return {2: 1.1, 3: 1.2, 4: 1.3}.get(count, 1.5 if count >= 5 else 1.0)
+    if count >= 5:
+        return UNISON_PARTY_MOD.get(5, 1.5)
+    return UNISON_PARTY_MOD.get(count, 1.0)
 
 
 def rumble_party_mod(count: int) -> float:
-    return {1: 2.0, 2: 2.2, 3: 2.4}.get(count, 2.6 if count >= 4 else 2.0)
+    if count >= 4:
+        return RUMBLE_PARTY_MOD.get(4, 2.6)
+    return RUMBLE_PARTY_MOD.get(count, 2.0)
 
 
 def compute_ex_gain(base_and_equip_ex_up: float, skill_ex_up_buff: float, base_divisor: float) -> int:
@@ -203,21 +240,21 @@ def compute_ex_gain(base_and_equip_ex_up: float, skill_ex_up_buff: float, base_d
 
 
 def compute_unison_ex_gain(participant_count: int, extra: int = 0) -> int:
-    return (participant_count * 40 + extra) if participant_count >= 2 else 0
+    return (participant_count * EX_UNISON_PER_UNIT + extra) if participant_count >= 2 else 0
 
 
 def compute_total_war_max_dmg_score(max_damage: int) -> float:
     if max_damage <= 1:
         return 0.0
     l4 = math.log(max_damage) / math.log(4.0)
-    return 2000.0 * l4 * l4
+    return TOTAL_WAR_MAX_DMG_COEFF * l4 * l4
 
 
 def compute_total_war_overkill_score(overkill: int) -> float:
     if overkill <= 1:
         return 0.0
     l4 = math.log(overkill) / math.log(4.0)
-    return 1000.0 * l4 * l4
+    return TOTAL_WAR_OVERKILL_COEFF * l4 * l4
 
 
 def attribute_compatibility(atk_attr: int, def_attr: int, attacker_is_player: bool) -> int:

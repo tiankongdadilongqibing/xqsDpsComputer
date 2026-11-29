@@ -119,6 +119,20 @@ MUTATIONS = [
         "return (ComputeExGain(baseAndEquipExUp, skillExUpBuff, 3.75), 0);",
         "dmg.predict_next_hit_ex_gain_matches_live_log",
     ),
+    (
+        "net_dedup_battle_window",
+        os.path.join("Policy", "NetworkDedupPolicy.cs"),
+        "public const long BattleApiWindowMs = 300;",
+        "public const long BattleApiWindowMs = 5000;",
+        "net.dedup_battle_start_short_window_allows_retry",
+    ),
+    (
+        "idle_poll_dirty_check",
+        os.path.join("Runtime", "BattleSessionStore.cs"),
+        "bool changed = emitJsonl || !TickSnapshotVisuallyEqual(_latestTick, snap);",
+        "bool changed = true;",
+        "session.idle_poll_snapshot_does_not_bump_version",
+    ),
 ]
 
 

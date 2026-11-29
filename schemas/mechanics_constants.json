@@ -1,0 +1,87 @@
+{
+  "$schema": "mechanics_constants_v1",
+  "description": "Shared battle mechanics constants SSOT for TskAnalyzer C# Policy and Python sim-solver (verified as of 2026-11).",
+  "rush": {
+    "standard_cap": 101,
+    "over_rush_cap": 300,
+    "standard_max_mult": 6.70,
+    "over_rush_max_mult": 8.04,
+    "over_rush_extra_pct": 134.0
+  },
+  "ct": {
+    "visible_track_max": 22,
+    "hard_track_max": 30,
+    "return_ct_floor": 5,
+    "pull_forward_min": 1,
+    "unison_charge_min": 1,
+    "rumble_winner_retreat": 3,
+    "rocket_start": {
+      "perfect": 10,
+      "good": 6,
+      "ok": 3
+    },
+    "charge_base_ct": {
+      "SPD": 12,
+      "SUP": 10,
+      "ATK": 9,
+      "HEAL": 8,
+      "DEF": 7
+    }
+  },
+  "knockback": {
+    "normal_attack_base_kb": 5,
+    "default_ally_weight": 30,
+    "def_role_weight": 80,
+    "enemy_count_mod": {
+      "5": 0.2,
+      "4": 0.3,
+      "3": 0.5,
+      "2": 0.7,
+      "1": 1.0
+    }
+  },
+  "ex": {
+    "gauge_cap": 400,
+    "rate_buff_cap": 300,
+    "unison_per_unit": 40,
+    "divisors": {
+      "normal": 3.75,
+      "charge": 1.5,
+      "charged_attack": 3.0,
+      "rumble_win": 5.0,
+      "non_def_hit": 10.0
+    }
+  },
+  "damage": {
+    "min_random_roll": 1.00,
+    "max_random_roll": 1.01,
+    "expected_random_roll": 1.005,
+    "unison_party_mod": {
+      "2": 1.1,
+      "3": 1.2,
+      "4": 1.3,
+      "5": 1.5
+    },
+    "rumble_party_mod": {
+      "1": 2.0,
+      "2": 2.2,
+      "3": 2.4,
+      "4": 2.6
+    },
+    "total_war_max_dmg_coeff": 2000.0,
+    "total_war_overkill_coeff": 1000.0
+  },
+  "stun_decay": {
+    "mob": [25, 20, 15],
+    "boss": [20, 16, 12]
+  },
+  "named_debuffs_pct": {
+    "target": 50.0,
+    "stigmata": 20.0,
+    "extremely_cold": 20.0,
+    "electrification": 20.0,
+    "collapse_1": 10.0,
+    "collapse_2": 20.0,
+    "collapse_3": 30.0
+  }
+}

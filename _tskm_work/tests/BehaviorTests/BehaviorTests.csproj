@@ -21,6 +21,7 @@
     <Compile Include="$(SrcRoot)\Policy\BuffCatalogPolicy.cs" />
     <Compile Include="$(SrcRoot)\Policy\ReconcilePolicy.cs" />
     <Compile Include="$(SrcRoot)\Policy\HudFormatPolicy.cs" />
+    <Compile Include="$(SrcRoot)\Policy\NetworkDedupPolicy.cs" />
     <Compile Include="$(SrcRoot)\Runtime\AttackSnapshotBuffer.cs" />
     <Compile Include="$(SrcRoot)\Runtime\BattleSessionStore.cs" />
     <Compile Include="$(SrcRoot)\Output\JsonText.cs" />

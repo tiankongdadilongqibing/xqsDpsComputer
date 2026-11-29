@@ -49,6 +49,7 @@ public sealed class BattleSessionStore
     private int _chargeCount;
     private int _sisterSkillCount;
     private long _overkillDamage;
+    private int _hookAnomalyCount;
     private readonly Dictionary<string, int> _hookHits = new Dictionary<string, int>();
     private Action<string, string> _jsonlSink; // (battleRef, jsonLine)
 
@@ -86,6 +87,22 @@ public sealed class BattleSessionStore
             {
                 return _segments.Count > 0 || _actions.Count > 0 || (_latestTick != null && _latestTick.Ct > 0);
             }
+        }
+    }
+
+    public int HookAnomalyCount
+    {
+        get { lock (_lock) return _hookAnomalyCount; }
+    }
+
+    public void RecordHookAnomaly(string hookName, string detail)
+    {
+        lock (_lock)
+        {
+            _hookAnomalyCount++;
+            _hookHits.TryGetValue("anomaly", out int c);
+            _hookHits["anomaly"] = c + 1;
+            _version++;
         }
     }
 
@@ -178,6 +195,7 @@ public sealed class BattleSessionStore
             _chargeCount = 0;
             _sisterSkillCount = 0;
             _overkillDamage = 0;
+            _hookAnomalyCount = 0;
 
             EmitLocked(bref, Output.JsonlSerializer.SerializeBattleStart(info));
             _version++;
@@ -228,13 +246,64 @@ public sealed class BattleSessionStore
 
             if (snap.PlayerTeam.RushCount > _maxRush) _maxRush = snap.PlayerTeam.RushCount;
 
+            bool changed = emitJsonl || !TickSnapshotVisuallyEqual(_latestTick, snap);
             _latestTick = snap;
             if (emitJsonl)
             {
                 EmitLocked(_currentBattleRef, Output.JsonlSerializer.SerializeTickSnapshot(_currentBattleRef, snap));
             }
-            _version++;
+            if (changed)
+            {
+                _version++;
+            }
         }
+    }
+
+    private static bool TickSnapshotVisuallyEqual(TickSnapshot a, TickSnapshot b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a == null || b == null) return false;
+        if (a.Ct != b.Ct || a.MaxCt != b.MaxCt || a.Wave != b.Wave || a.OverRushCap != b.OverRushCap) return false;
+        if (!TeamSnapshotEqual(a.PlayerTeam, b.PlayerTeam)) return false;
+        if (!TeamSnapshotEqual(a.EnemyTeam, b.EnemyTeam)) return false;
+
+        int ucA = a.Units?.Count ?? 0;
+        int ucB = b.Units?.Count ?? 0;
+        if (ucA != ucB) return false;
+        for (int i = 0; i < ucA; i++)
+        {
+            var ua = a.Units[i];
+            var ub = b.Units[i];
+            if (ua.IsPlayer != ub.IsPlayer || ua.SlotIndex != ub.SlotIndex || ua.UnitId != ub.UnitId
+                || ua.CtPos != ub.CtPos || ua.Hp != ub.Hp || ua.BattleAtk != ub.BattleAtk
+                || ua.BaseExRate != ub.BaseExRate || ua.IsCharge != ub.IsCharge
+                || ua.IsStun != ub.IsStun || ua.StunWt != ub.StunWt || ua.StunCount != ub.StunCount
+                || ua.IsDead != ub.IsDead)
+            {
+                return false;
+            }
+            int bcA = ua.Buffs?.Count ?? 0;
+            int bcB = ub.Buffs?.Count ?? 0;
+            if (bcA != bcB) return false;
+            for (int j = 0; j < bcA; j++)
+            {
+                var ba = ua.Buffs[j];
+                var bb = ub.Buffs[j];
+                if (ba.SkillType != bb.SkillType || ba.Value1 != bb.Value1 || ba.RemainingCt != bb.RemainingCt)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool TeamSnapshotEqual(TeamSnapshot a, TeamSnapshot b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a == null || b == null) return false;
+        return a.Hp == b.Hp && a.MaxHp == b.MaxHp && a.BarrierHp == b.BarrierHp
+            && a.ExGauge == b.ExGauge && a.MaxExGauge == b.MaxExGauge
+            && a.RushCount == b.RushCount
+            && a.WeakIsWarning == b.WeakIsWarning && a.WeakGaugeValue == b.WeakGaugeValue;
     }
 
     public void RecordActionCommit(ActionCommitRecord action)

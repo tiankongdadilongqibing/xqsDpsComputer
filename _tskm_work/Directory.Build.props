@@ -1,0 +1,40 @@
+<Project>
+  <PropertyGroup>
+    <!-- Single source of truth for TskAnalyzer version -->
+    <TskVersion>0.1.4</TskVersion>
+    <Version>$(TskVersion)</Version>
+    <AssemblyVersion>$(TskVersion).0</AssemblyVersion>
+    <FileVersion>$(TskVersion).0</FileVersion>
+
+    <!-- Resolve game directory via TSK_GAME_DIR env var or workspace root fallback -->
+    <TskGameDir Condition="'$(TskGameDir)' == '' and '$(TSK_GAME_DIR)' != ''">$(TSK_GAME_DIR)</TskGameDir>
+    <TskGameDir Condition="'$(TskGameDir)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</TskGameDir>
+
+    <!-- Resolve BepInEx core directory without any machine-specific hardcoded paths -->
+    <BepInExCoreDir Condition="'$(BepInExCoreDir)' == '' and Exists('$(TskGameDir)\BepInEx\core\BepInEx.Core.dll')">$(TskGameDir)\BepInEx\core</BepInExCoreDir>
+    <BepInExCoreDir Condition="'$(BepInExCoreDir)' == '' and Exists('$(MSBuildThisFileDirectory)ref-bepinex-core\BepInEx.Core.dll')">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)ref-bepinex-core'))</BepInExCoreDir>
+
+    <!-- Resolve Unity/IL2CPP interop directory -->
+    <InteropDir Condition="'$(InteropDir)' == '' and Exists('$(TskGameDir)\BepInEx\interop\Assembly-CSharp.dll')">$(TskGameDir)\BepInEx\interop</InteropDir>
+    <InteropDir Condition="'$(InteropDir)' == '' and Exists('$(MSBuildThisFileDirectory)ref-interop\Assembly-CSharp.dll')">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)ref-interop'))</InteropDir>
+  </PropertyGroup>
+
+  <!-- Generate compile-time BuildInfo.Version from TskVersion so BepInPlugin attribute stays in sync -->
+  <Target Name="GenerateTskVersionSource" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_TskVersionFile>$(IntermediateOutputPath)TskVersion.g.cs</_TskVersionFile>
+      <_TskVersionCode>// &lt;auto-generated /&gt;
+namespace TskAnalyzer%3B
+public static partial class BuildInfo
+{
+    public const string Version = "$(TskVersion)"%3B
+}
+</_TskVersionCode>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_TskVersionFile)" Lines="$(_TskVersionCode)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_TskVersionFile)" />
+      <FileWrites Include="$(_TskVersionFile)" />
+    </ItemGroup>
+  </Target>
+</Project>

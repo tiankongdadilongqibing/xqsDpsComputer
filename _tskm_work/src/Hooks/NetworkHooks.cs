@@ -2,20 +2,21 @@ using System;
 using HarmonyLib;
 using TKS.Network;
 using TKS.Network.Domain;
+using TskAnalyzer.Policy;
 
 namespace TskAnalyzer.Hooks;
 
 /// <summary>
 /// Passive read-only capture of decrypted API JSON responses via TKS.Network.HttpClient.FormatData.
 ///
-/// NOTE (measured 2026-11-29): FormatData(apiName, _data, _key) is invoked for XOR masking/unmasking
-/// (often 4x per response). We inspect BOTH input (__1) and output (__result), record ONLY plaintext
-/// JSON starting with '{', and deduplicate identical payloads within 5 seconds to avoid disk bloat.
+/// NOTE (measured 2026-11-29): FormatData(apiName, _data, _key) is invoked up to 4x within ~2ms
+/// per API response for XOR masking/unmasking. We inspect BOTH input (__1) and output (__result),
+/// record ONLY plaintext JSON starting with '{', and delegate deduplication to NetworkDedupPolicy
+/// (300ms burst filter on battle/start so retries are never dropped; 1500ms on idempotent read APIs).
 /// </summary>
 internal static class NetworkHooks
 {
-    private static string _lastDedupKey = "";
-    private static DateTime _lastDedupUtc = DateTime.MinValue;
+    private static readonly NetworkDedupPolicy Dedup = new NetworkDedupPolicy();
 
     public static void Install(Harmony harmony)
     {
@@ -55,16 +56,13 @@ internal static class NetworkHooks
             string json = PickPlaintextJson(__1, __result);
             if (string.IsNullOrEmpty(json)) return;
 
-            string head = json.Length > 64 ? json.Substring(0, 64) : json;
-            string dedupKey = $"{(int)__0}:{json.Length}:{head}";
-            var now = DateTime.UtcNow;
-            if (dedupKey == _lastDedupKey && (now - _lastDedupUtc).TotalSeconds < 5.0)
+            string apiStr = __0.ToString();
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (!Dedup.ShouldAccept(apiStr, json, nowMs))
                 return;
-            _lastDedupKey = dedupKey;
-            _lastDedupUtc = now;
 
-            Plugin.SessionStore.RecordApiSync(__0.ToString(), json);
-            Output.RuntimeLog.Write($"[API] captured plaintext {__0} ({json.Length} chars)");
+            Plugin.SessionStore.RecordApiSync(apiStr, json);
+            Output.RuntimeLog.Write($"[API] captured plaintext {apiStr} ({json.Length} chars)");
         }
         catch (Exception ex)
         {

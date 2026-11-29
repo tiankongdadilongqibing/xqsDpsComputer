@@ -103,11 +103,41 @@ def method_matches(lines: list[str], method: str, params: list[str]) -> bool:
     return False
 
 
+def verify_manifest(manifest: dict, dll_path: str, dump_map: dict[str, list[str]] | None, verbose: bool = True) -> tuple[int, int]:
+    ok = 0
+    missing = 0
+    cache: dict[str, list[str]] = {}
+
+    for h in manifest.get("hooks", []):
+        label = h["label"]
+        tname = h["type"]
+        mname = h["method"]
+        params = h.get("params", [])
+
+        if dump_map is not None:
+            lines = dump_map.get(tname, [])
+        else:
+            if tname not in cache:
+                cache[tname] = inspect_dll_type(dll_path, tname)
+            lines = cache[tname]
+
+        if method_matches(lines, mname, params):
+            if verbose:
+                print(f"[OK]      {label}")
+            ok += 1
+        else:
+            if verbose:
+                print(f"[MISSING] {label}")
+            missing += 1
+    return ok, missing
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify TskAnalyzer hook signatures against Assembly-CSharp")
     ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
     ap.add_argument("--dll", default="", help="Path to Assembly-CSharp.dll (interop)")
     ap.add_argument("--dump", default="", help="Path to TskDumper text dump")
+    ap.add_argument("--selftest", action="store_true", help="Tamper one manifest param type in memory and assert failure")
     args = ap.parse_args()
 
     with open(args.manifest, "r", encoding="utf-8") as fh:
@@ -133,29 +163,23 @@ def main() -> int:
         print("[ERR] specify --dll <Assembly-CSharp.dll> or --dump <tsk_assembly_csharp.txt>")
         return 2
 
-    ok = 0
-    missing = 0
-    cache: dict[str, list[str]] = {}
-
-    for h in manifest.get("hooks", []):
-        label = h["label"]
-        tname = h["type"]
-        mname = h["method"]
-        params = h.get("params", [])
-
-        if dump_map is not None:
-            lines = dump_map.get(tname, [])
-        else:
-            if tname not in cache:
-                cache[tname] = inspect_dll_type(dll_path, tname)
-            lines = cache[tname]
-
-        if method_matches(lines, mname, params):
-            print(f"[OK]      {label}")
-            ok += 1
-        else:
-            print(f"[MISSING] {label}")
-            missing += 1
+    ok, missing = verify_manifest(manifest, dll_path, dump_map, verbose=not args.selftest)
+    if args.selftest:
+        if missing != 0 or ok == 0:
+            print(f"[FAIL] selftest baseline failed: ok={ok} missing={missing}")
+            return 1
+        tampered = json.loads(json.dumps(manifest))
+        target_hook = next((h for h in tampered.get("hooks", []) if h.get("params")), None)
+        if target_hook is None:
+            print("[FAIL] selftest: no hook with params found in manifest")
+            return 1
+        target_hook["params"][0] = "System.TamperedType"
+        ok2, missing2 = verify_manifest(tampered, dll_path, dump_map, verbose=False)
+        if missing2 < 1:
+            print(f"[FAIL] selftest: tampered param type was NOT detected (ok={ok2} missing={missing2})")
+            return 1
+        print(f"[PASS] SYMBOL_DIFF_SELFTEST: baseline={ok}/{ok} tampered_detected={missing2} ({target_hook['label']})")
+        return 0
 
     print(f"SYMBOL_DIFF: ok={ok} missing={missing} total={ok + missing}")
     return 0 if missing == 0 else 1

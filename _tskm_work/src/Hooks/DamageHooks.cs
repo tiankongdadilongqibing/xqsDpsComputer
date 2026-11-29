@@ -176,6 +176,12 @@ internal static class DamageHooks
         int ct = GameRef.IsAlive(main) ? main.turnCount : 0;
         int wave = GameRef.IsAlive(main) ? (main.nowWave + 1) : 1;
 
+        if (!DamageFormulaPolicy.ValidateDamageHookArgs(damage, rawRate, ct, out string rangeReason))
+        {
+            Output.RuntimeLog.Warn($"DmgRange:{hitKind}", rangeReason);
+            Plugin.SessionStore.RecordHookAnomaly($"DamageHooks.{hitKind}", rangeReason);
+        }
+
         bool atkIsPlayer = GameRef.IsAlive(attacker)
             ? GameStateReader.IsPlayerNote(attacker)
             : (GameRef.IsAlive(defender) && !GameStateReader.IsPlayerNote(defender));

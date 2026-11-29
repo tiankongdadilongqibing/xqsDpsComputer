@@ -44,22 +44,28 @@ python tsk_replay.py --latest --objective fastest_clear --beam 32
 
 ## 2. 构建、测试与维护
 
+通过 `_tskm_work/Directory.Build.props` 统一解析游戏目录与版本号（默认使用仓库根目录；在独立源码目录构建时设置环境变量 `TSK_GAME_DIR` 指向游戏根目录）：
+
 ```powershell
+# 可选：在游戏目录外构建时指定游戏目录
+$env:TSK_GAME_DIR = "D:\dmmplayer\Twinkle_StarKnightsX"
+
 # 1. 构建插件（0 警告 0 错误）
 D:\dmmplayer\dotnet-sdk6\dotnet.exe build _tskm_work/src/TskAnalyzer.csproj -c Release
 
-# 2. 运行 C# 纯逻辑行为测试（45 例）
+# 2. 运行 C# 纯逻辑行为测试（含 schemas/mechanics_constants.json 跨语言常量一致校验）
 D:\dmmplayer\dotnet-sdk6\dotnet.exe run --project _tskm_work/tests/BehaviorTests/BehaviorTests.csproj -c Release -- --quiet
 
-# 3. 运行 C# 变异负控闸门（12 例，每例必须让具名用例变红）
+# 3. 运行 C# 变异负控闸门（每例必须让具名用例变红）
 python _tskm_work/tests/negative_control.py
 
-# 4. 运行 Python 模拟器与 Beam Search 求解器测试（含 Golden JSONL 端到端对拍）
-python _tskm_work/sim-solver/test_solver.py
+# 4. 运行 Python 模拟器与 Beam Search 求解器测试
+python -m unittest discover -s _tskm_work/sim-solver -p "test_*.py"
 
-# 5. 游戏版本更新后检查 17 个 Hook 符号签名是否变动
+# 5. 游戏版本更新后检查 22 个 Hook 符号签名是否变动（含 --selftest 负面自检）
 python _tskm_work/tools/symbol_diff.py
+python _tskm_work/tools/symbol_diff.py --selftest
 
 # 6. 关闭游戏后安全部署 DLL（自动备份旧版 + SHA256 校验）
-python _tskm_work/tools/deploy.py --tag v0.1.0
+python _tskm_work/tools/deploy.py --tag v0.1.4
 ```

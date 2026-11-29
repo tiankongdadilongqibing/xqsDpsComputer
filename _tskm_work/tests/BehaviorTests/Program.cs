@@ -13,7 +13,7 @@ namespace BehaviorTests;
 
 internal static class Program
 {
-    private const int ExpectedCases = 53;
+    private const int ExpectedCases = 59;
 
     private static int _passed;
     private static int _failed;
@@ -754,6 +754,133 @@ internal static class Program
             True(rows.Any(r => r.Text.Contains("下击EX:+58/蓄+144")), "normal ally must show normal/charge EX prediction");
             // Fiona charging with 168 + 60 = 228 -> ceil(328/3.0) = 110
             True(rows.Any(r => r.Text.Contains("下击EX:+110(蓄力)")), "charging ally must show charged attack EX prediction");
+        });
+
+        Case("build.version_matches_directory_build_props", () =>
+        {
+            True(!string.IsNullOrEmpty(BuildInfo.Version), "BuildInfo.Version must be generated from Directory.Build.props");
+            Eq("0.1.4", BuildInfo.Version, "single source version");
+        });
+
+        Case("dmg.hook_arg_range_validation_and_anomaly_count", () =>
+        {
+            True(DamageFormulaPolicy.ValidateDamageHookArgs(12345, 500, 15, out string okReason));
+            Eq("", okReason);
+            True(!DamageFormulaPolicy.ValidateDamageHookArgs(-10, 500, 15, out string negDmg));
+            True(negDmg.Contains("damage="));
+            True(!DamageFormulaPolicy.ValidateDamageHookArgs(100, -1, 15, out string negRate));
+            True(negRate.Contains("rawRate="));
+            True(!DamageFormulaPolicy.ValidateDamageHookArgs(100, 100, 1050, out string badCt));
+            True(badCt.Contains("ct="));
+
+            var store = new BattleSessionStore(new BattleRefAllocator("anom"));
+            store.BeginBattle(new BattleStartInfo { StageName = "Anom" });
+            Eq(0, store.HookAnomalyCount);
+            store.RecordHookAnomaly("DamageHooks.Skill", badCt);
+            Eq(1, store.HookAnomalyCount);
+            True(store.FormatHeartbeat().Contains("anomaly=1"));
+        });
+
+        Case("net.dedup_battle_start_short_window_allows_retry", () =>
+        {
+            var dedup = new NetworkDedupPolicy();
+            string payload1 = "{\"battle_seed\":111,\"stage\":1}";
+            string payload2 = "{\"battle_seed\":222,\"stage\":1}";
+
+            // First call accepted, 2ms XOR burst duplicate rejected, 350ms retry accepted
+            True(dedup.ShouldAccept("BattleStart", payload1, 1000), "first BattleStart must pass");
+            True(!dedup.ShouldAccept("BattleStart", payload1, 1002), "2ms burst duplicate must be filtered");
+            True(dedup.ShouldAccept("BattleStart", payload1, 1450), "450ms retry with same payload must pass");
+            // Different battle_seed passes immediately even at +5ms
+            True(dedup.ShouldAccept("BattleStart", payload2, 1455), "different seed must pass immediately");
+        });
+
+        Case("net.dedup_read_api_1500ms_window", () =>
+        {
+            var dedup = new NetworkDedupPolicy();
+            string payload = "{\"units\":[1,2,3]}";
+            True(dedup.ShouldAccept("UnitList", payload, 1000), "first UnitList must pass");
+            True(!dedup.ShouldAccept("UnitList", payload, 1500), "500ms duplicate UnitList must be filtered");
+            True(!dedup.ShouldAccept("UnitList", payload, 2400), "1400ms duplicate UnitList must be filtered");
+            True(dedup.ShouldAccept("UnitList", payload, 2600), "1600ms later UnitList must pass");
+        });
+
+        Case("session.idle_poll_snapshot_does_not_bump_version", () =>
+        {
+            var store = new BattleSessionStore(new BattleRefAllocator("idle"));
+            store.BeginBattle(new BattleStartInfo { StageName = "Idle" });
+            TickSnapshot MakeSnap(int ex) => new TickSnapshot
+            {
+                Ct = 10, MaxCt = 180, Wave = 1, OverRushCap = 101,
+                PlayerTeam = new TeamSnapshot { Hp = 50000, MaxHp = 50000, ExGauge = ex, MaxExGauge = 400, RushCount = 5 },
+                EnemyTeam = new TeamSnapshot { Hp = 100000, MaxHp = 100000 },
+                Units = new List<UnitSnapshot>
+                {
+                    new UnitSnapshot
+                    {
+                        SlotIndex = 0, IsPlayer = true, UnitId = 1001, Name = "A", CtPos = 3, Hp = 10000, BattleAtk = 5000, BaseExRate = 120,
+                        Buffs = new List<BuffSnapshot> { new BuffSnapshot { SkillType = 300, Value1 = 5000, RemainingCt = 12 } }
+                    }
+                }
+            };
+
+            store.RecordTickSnapshot(MakeSnap(200), emitJsonl: false);
+            int v1 = store.Version;
+            store.RecordTickSnapshot(MakeSnap(200), emitJsonl: false);
+            Eq(v1, store.Version, "identical idle poll snapshot must not bump Version");
+            store.RecordTickSnapshot(MakeSnap(240), emitJsonl: false);
+            True(store.Version > v1, "changed snapshot must bump Version");
+        });
+
+        Case("schema.mechanics_constants_match_csharp_policies", () =>
+        {
+            string dir = AppContext.BaseDirectory;
+            string jsonPath = null;
+            for (int i = 0; i < 8 && !string.IsNullOrEmpty(dir); i++)
+            {
+                string cand = Path.Combine(dir, "schemas", "mechanics_constants.json");
+                if (File.Exists(cand)) { jsonPath = cand; break; }
+                dir = Directory.GetParent(dir)?.FullName;
+            }
+            True(jsonPath != null, "schemas/mechanics_constants.json must be discoverable from workspace");
+            using var doc = JsonDocument.Parse(File.ReadAllText(jsonPath));
+            var root = doc.RootElement;
+
+            var rush = root.GetProperty("rush");
+            Eq(rush.GetProperty("standard_cap").GetInt32(), DamageFormulaPolicy.StandardRushCap);
+            Eq(rush.GetProperty("over_rush_cap").GetInt32(), DamageFormulaPolicy.OverRushCap);
+            Near(rush.GetProperty("standard_max_mult").GetDouble(), DamageFormulaPolicy.ComputeRushMultiplier(101, 101), 1e-6);
+            Near(rush.GetProperty("over_rush_max_mult").GetDouble(), DamageFormulaPolicy.ComputeRushMultiplier(300, 300), 1e-6);
+
+            var ct = root.GetProperty("ct");
+            Eq(ct.GetProperty("visible_track_max").GetInt32(), CtTimelinePolicy.VisibleTrackMaxCt);
+            Eq(ct.GetProperty("hard_track_max").GetInt32(), CtTimelinePolicy.HardTrackMaxCt);
+            Eq(ct.GetProperty("return_ct_floor").GetInt32(), CtTimelinePolicy.ReturnCtFloor);
+            Eq(ct.GetProperty("pull_forward_min").GetInt32(), CtTimelinePolicy.PullForwardMinCt);
+            Eq(ct.GetProperty("unison_charge_min").GetInt32(), CtTimelinePolicy.UnisonChargeMinCt);
+            Eq(ct.GetProperty("rumble_winner_retreat").GetInt32(), CtTimelinePolicy.RumbleWinnerRetreatCt);
+            var chg = ct.GetProperty("charge_base_ct");
+            foreach (var role in new[] { "SPD", "SUP", "ATK", "HEAL", "DEF" })
+                Eq(chg.GetProperty(role).GetInt32(), CtTimelinePolicy.DefaultChargeCtForRole(role), $"charge_base_ct[{role}]");
+
+            var kb = root.GetProperty("knockback");
+            Eq(kb.GetProperty("normal_attack_base_kb").GetInt32(), CtTimelinePolicy.NormalAttackBaseKb);
+            Eq(kb.GetProperty("default_ally_weight").GetInt32(), CtTimelinePolicy.DefaultAllyWeight);
+            Eq(kb.GetProperty("def_role_weight").GetInt32(), CtTimelinePolicy.DefRoleWeight);
+
+            var ex = root.GetProperty("ex");
+            Eq(ex.GetProperty("gauge_cap").GetInt32(), DamageFormulaPolicy.ExGaugeCap);
+            Eq(ex.GetProperty("rate_buff_cap").GetInt32(), DamageFormulaPolicy.ExRateBuffCap);
+            Eq(ex.GetProperty("unison_per_unit").GetInt32() * 3, DamageFormulaPolicy.ComputeUnisonExGain(3));
+
+            var stun = root.GetProperty("stun_decay");
+            var mobArr = stun.GetProperty("mob");
+            var bossArr = stun.GetProperty("boss");
+            for (int i = 0; i < 3; i++)
+            {
+                Eq(mobArr[i].GetInt32(), CtTimelinePolicy.ComputeStunDurationCt(false, i), $"mob stun[{i}]");
+                Eq(bossArr[i].GetInt32(), CtTimelinePolicy.ComputeStunDurationCt(true, i), $"boss stun[{i}]");
+            }
         });
     }
 }

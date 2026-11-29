@@ -237,4 +237,29 @@ public static class DamageFormulaPolicy
         double l4 = Math.Log(overkill) / Math.Log(4.0);
         return 1000.0 * l4 * l4;
     }
+
+    /// <summary>
+    /// Lightweight runtime range validation for positional damage hook arguments.
+    /// Returns true if all values are within plausible bounds; otherwise outputs a diagnostic reason.
+    /// </summary>
+    public static bool ValidateDamageHookArgs(long damage, long rawRate, int ct, out string reason)
+    {
+        if (damage < 0)
+        {
+            reason = $"damage={damage}<0";
+            return false;
+        }
+        if (rawRate < 0)
+        {
+            reason = $"rawRate={rawRate}<0";
+            return false;
+        }
+        if (ct < 0 || ct > 999)
+        {
+            reason = $"ct={ct} out of [0,999]";
+            return false;
+        }
+        reason = "";
+        return true;
+    }
 }

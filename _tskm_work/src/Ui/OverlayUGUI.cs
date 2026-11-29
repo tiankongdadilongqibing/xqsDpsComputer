@@ -30,6 +30,11 @@ public static class OverlayUGUI
     private static RectTransform _contentRt;
     private static readonly List<Text> _rowTexts = new List<Text>();
     private static readonly List<RectTransform> _rowRts = new List<RectTransform>();
+    private static readonly List<string> _cachedRowText = new List<string>();
+    private static readonly List<HudRowTone> _cachedRowTone = new List<HudRowTone>();
+    private static readonly List<float> _cachedRowHeight = new List<float>();
+    private static readonly List<float> _cachedRowPrefW = new List<float>();
+    private static float _cachedTextBoxW = -1f;
     private static Sprite _whiteSprite;
     private static Font _font;
     private static bool _fontAttempted;
@@ -43,6 +48,7 @@ public static class OverlayUGUI
     private static int _lastScreenW;
     private static int _lastScreenH;
     private static float _lastRefresh;
+    private static bool _scrollDirty;
     private static int _scrollRow;
     private static float _panelWidth = 560f;
     private static float _panelHeight = 120f;
@@ -61,6 +67,7 @@ public static class OverlayUGUI
     private const float BaseRowHeight = 19f;
     private const float Pad = 10f;
     private const float PxPerCol = 7.4f;
+    private const float MinRenderIntervalSec = 0.09f; // 90ms throttle on high-frequency damage updates
     private const int MaxPoolRows = 96;
 
     [DllImport("user32.dll")]
@@ -77,6 +84,11 @@ public static class OverlayUGUI
         {
             _rowTexts.Clear();
             _rowRts.Clear();
+            _cachedRowText.Clear();
+            _cachedRowTone.Clear();
+            _cachedRowHeight.Clear();
+            _cachedRowPrefW.Clear();
+            _cachedTextBoxW = -1f;
 
             var root = new GameObject("TskAnalyzerCanvas");
             UnityEngine.Object.DontDestroyOnLoad(root);
@@ -147,8 +159,8 @@ public static class OverlayUGUI
         if (f8 && !_prevF8) { View = HudViewMode.Summary; Visible = true; _scrollRow = 0; }
         if (f9 && !_prevF9) { Visible = !Visible; }
         if (f10 && !_prevF10) { ShowEnemies = !ShowEnemies; }
-        if (pgUp && !_prevPgUp) { _scrollRow = Math.Max(0, _scrollRow - 4); _lastVersion = -1; }
-        if (pgDn && !_prevPgDn) { _scrollRow += 4; _lastVersion = -1; }
+        if (pgUp && !_prevPgUp) { _scrollRow = Math.Max(0, _scrollRow - 4); _scrollDirty = true; }
+        if (pgDn && !_prevPgDn) { _scrollRow += 4; _scrollDirty = true; }
 
         try
         {
@@ -156,7 +168,7 @@ public static class OverlayUGUI
             if (Visible && Math.Abs(wheel) > 0.05f)
             {
                 _scrollRow = Math.Max(0, _scrollRow + (wheel > 0f ? -3 : 3));
-                _lastVersion = -1;
+                _scrollDirty = true;
             }
         }
         catch { }
@@ -172,7 +184,7 @@ public static class OverlayUGUI
         // Canvas survival self-check (Wave transitions / returning to home screen)
         if (!EnsureCreated()) return;
 
-        // Hold Shift instant-hide
+        // Hold Shift instant-hide (always immediate, never throttled)
         bool shiftHide = (Plugin.CfgShiftInstantHide == null || Plugin.CfgShiftInstantHide.Value) && KeyDown(0x10);
         bool effectiveVisible = Visible && !shiftHide;
         if (!GameRef.IsNull(_canvasGroup))
@@ -184,8 +196,14 @@ public static class OverlayUGUI
         int ver = Plugin.SessionStore.Version;
         float now = Time.unscaledTime;
         bool screenChanged = Screen.width != _lastScreenW || Screen.height != _lastScreenH;
-        bool dirty = ver != _lastVersion || View != _lastView || ShowEnemies != _lastShowEnemies || screenChanged;
-        if (!dirty && now - _lastRefresh < 1.0f) return;
+        bool forceImmediate = View != _lastView || ShowEnemies != _lastShowEnemies || screenChanged || _scrollDirty;
+        bool versionChanged = ver != _lastVersion;
+
+        if (!forceImmediate)
+        {
+            if (!versionChanged) return;
+            if (now - _lastRefresh < MinRenderIntervalSec) return;
+        }
 
         _lastVersion = ver;
         _lastView = View;
@@ -193,6 +211,7 @@ public static class OverlayUGUI
         _lastScreenW = Screen.width;
         _lastScreenH = Screen.height;
         _lastRefresh = now;
+        _scrollDirty = false;
 
         RenderCurrentRows();
     }
@@ -220,12 +239,14 @@ public static class OverlayUGUI
         Font font = GetFont();
 
         float textBoxW = estimatedW - Pad * 2f;
+        bool widthChanged = Math.Abs(textBoxW - _cachedTextBoxW) > 1f;
+        _cachedTextBoxW = textBoxW;
         float actualMaxTextW = 0f;
         float y = 0f;
         int rendered = 0;
         int firstIdx = _scrollRow;
 
-        // First pass: measure & place visible rows with true Unity Text wrapping & preferredHeight
+        // First pass: measure & place visible rows with per-row text/width caching to eliminate redundant preferredHeight queries
         int poolIdx = 0;
         bool truncatedBottom = false;
         for (int rIdx = firstIdx; rIdx < rows.Count && poolIdx < _rowTexts.Count; rIdx++)
@@ -235,28 +256,48 @@ public static class OverlayUGUI
             if (GameRef.IsNull(txt) || GameRef.IsNull(rt)) break;
 
             var row = rows[rIdx];
+            bool fontChanged = false;
             if (!GameRef.IsNull(font) && !GameRef.Same(txt.font, font))
             {
                 txt.font = font;
                 try { txt.material = font.material; } catch { }
+                fontChanged = true;
             }
-            txt.text = row.Text;
-            txt.color = ToneToColor(row.Tone);
 
-            // Set box width before querying preferredHeight so Unity calculates exact wrapped height
-            rt.anchorMin = new Vector2(0f, 1f);
-            rt.anchorMax = new Vector2(0f, 1f);
-            rt.pivot = new Vector2(0f, 1f);
-            rt.sizeDelta = new Vector2(textBoxW, BaseRowHeight);
-
-            float prefH = BaseRowHeight;
-            float prefW = 0f;
-            try
+            bool textChanged = _cachedRowText[poolIdx] != row.Text;
+            bool toneChanged = _cachedRowTone[poolIdx] != row.Tone;
+            if (textChanged)
             {
-                prefW = txt.preferredWidth;
-                prefH = Math.Max(BaseRowHeight, (float)Math.Ceiling(txt.preferredHeight) + 2f);
+                txt.text = row.Text;
+                _cachedRowText[poolIdx] = row.Text;
             }
-            catch { }
+            if (toneChanged)
+            {
+                txt.color = ToneToColor(row.Tone);
+                _cachedRowTone[poolIdx] = row.Tone;
+            }
+
+            float prefH = _cachedRowHeight[poolIdx];
+            float prefW = _cachedRowPrefW[poolIdx];
+            if (textChanged || widthChanged || fontChanged || prefH <= 0f)
+            {
+                // Set box width before querying preferredHeight so Unity calculates exact wrapped height
+                rt.anchorMin = new Vector2(0f, 1f);
+                rt.anchorMax = new Vector2(0f, 1f);
+                rt.pivot = new Vector2(0f, 1f);
+                rt.sizeDelta = new Vector2(textBoxW, BaseRowHeight);
+
+                prefH = BaseRowHeight;
+                prefW = 0f;
+                try
+                {
+                    prefW = txt.preferredWidth;
+                    prefH = Math.Max(BaseRowHeight, (float)Math.Ceiling(txt.preferredHeight) + 2f);
+                }
+                catch { }
+                _cachedRowHeight[poolIdx] = prefH;
+                _cachedRowPrefW[poolIdx] = prefW;
+            }
 
             // Leave room for scroll hint row if more rows follow
             bool hasMoreAfter = rIdx + 1 < rows.Count;
@@ -286,8 +327,19 @@ public static class OverlayUGUI
             {
                 if (!txt.gameObject.activeSelf) txt.gameObject.SetActive(true);
                 if (!GameRef.IsNull(font) && !GameRef.Same(txt.font, font)) txt.font = font;
-                txt.text = $"--- 显示第 {firstIdx + 1}-{firstIdx + rendered} 行 / 共 {rows.Count} 行 (滚轮 / PgUp / PgDn 滚动) ---";
-                txt.color = DimColor;
+                string hint = $"--- 显示第 {firstIdx + 1}-{firstIdx + rendered} 行 / 共 {rows.Count} 行 (滚轮 / PgUp / PgDn 滚动) ---";
+                if (_cachedRowText[poolIdx] != hint)
+                {
+                    txt.text = hint;
+                    _cachedRowText[poolIdx] = hint;
+                }
+                if (_cachedRowTone[poolIdx] != HudRowTone.Dim)
+                {
+                    txt.color = DimColor;
+                    _cachedRowTone[poolIdx] = HudRowTone.Dim;
+                }
+                _cachedRowHeight[poolIdx] = BaseRowHeight;
+                _cachedRowPrefW[poolIdx] = 0f;
                 rt.anchorMin = new Vector2(0f, 1f);
                 rt.anchorMax = new Vector2(0f, 1f);
                 rt.pivot = new Vector2(0f, 1f);
@@ -384,6 +436,10 @@ public static class OverlayUGUI
             }
             _rowTexts.Add(t);
             _rowRts.Add(t.rectTransform);
+            _cachedRowText.Add(null);
+            _cachedRowTone.Add((HudRowTone)(-1));
+            _cachedRowHeight.Add(0f);
+            _cachedRowPrefW.Add(0f);
         }
     }
 
