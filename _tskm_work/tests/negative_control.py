@@ -133,6 +133,20 @@ MUTATIONS = [
         "bool changed = true;",
         "session.idle_poll_snapshot_does_not_bump_version",
     ),
+    (
+        "dynamic_426_447_calc",
+        os.path.join("Policy", "BuffCatalogPolicy.cs"),
+        "return b.EffectiveValue > 0 ? b.EffectiveValue : b.Value1;",
+        "return b.Value1;",
+        "buff.dynamic_426_447_30007_matches_live_0005_log",
+    ),
+    (
+        "scroll_clamp_guard",
+        os.path.join("Policy", "HudFormatPolicy.cs"),
+        "int maxScroll = Math.Max(0, totalRows - visibleRows);",
+        "int maxScroll = totalRows;",
+        "hud.scroll_clamp_prevents_scrolling_when_content_fits",
+    ),
 ]
 
 

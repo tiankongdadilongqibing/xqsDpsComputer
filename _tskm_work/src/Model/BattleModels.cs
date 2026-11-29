@@ -10,6 +10,8 @@ public sealed class BuffSnapshot
     public string Category = "";
     public int Value1;
     public int Value2;
+    public int Value3;
+    public int EffectiveValue; // Live evaluated value (e.g. DmgUpAllyRateBit v1*matchingAllies, DmgUpExplosionLv min(v3,v1+v2*lv))
     public int RemainingCt;
     public int MaxCt;
     public int TimeType;

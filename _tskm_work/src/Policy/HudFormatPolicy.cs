@@ -243,32 +243,126 @@ public static class HudFormatPolicy
 
     private static void BuildBuffsView(List<HudRow> rows, TickSnapshot snap, bool showEnemies)
     {
-        rows.Add(new HudRow("---- Buff/Debuff 精确剩余CT (突破 UI +999% 封顶) ----", HudRowTone.Dim));
-        foreach (var u in snap.Units.Where(u => !u.IsDead && (showEnemies || u.IsPlayer)))
-        {
-            var (atkPct, crtPct, crtDmgPct, ctRedPct, dmgTakenPct, namedPct, _, _, overRush) =
-                BuffCatalogPolicy.SummarizeUnitBuffs(u.Buffs);
-            string side = u.IsPlayer ? "我" : "敌";
-            string header = $"[{side}{u.SlotIndex + 1}] {Trunc(u.Name, 10)} (Buff数:{u.Buffs.Count}) " +
-                            $"ATK+{atkPct:0}% 暴率+{crtPct:0}% 暴伤+{crtDmgPct:0}% CT-{ctRedPct:0}% 易伤+{dmgTakenPct:0}% 异名+{namedPct:0}%" +
-                            (overRush ? " [OverRush]" : "");
-            rows.Add(new HudRow(header, u.IsPlayer ? HudRowTone.Ally : HudRowTone.Enemy));
+        rows.Add(new HudRow("---- Buff/Debuff 精确剩余CT (突破 UI +999% 封顶, 敌方置顶) ----", HudRowTone.Dim));
 
-            var important = u.Buffs
-                .Where(b => b.RemainingCt > 0 || b.Value1 != 0)
-                .OrderBy(b => b.RemainingCt <= 0 ? 9999 : b.RemainingCt)
-                .Take(8);
-            foreach (var b in important)
+        // 1. Show living enemies FIRST when showEnemies is enabled so enemy debuff countdowns
+        // are ALWAYS visible at the top without scrolling past 40+ ally buff rows!
+        if (showEnemies)
+        {
+            var enemies = snap.Units.Where(u => !u.IsDead && !u.IsPlayer).OrderBy(u => u.SlotIndex).ToList();
+            if (enemies.Count > 0)
             {
-                string rem = b.RemainingCt > 0 ? $"余{b.RemainingCt}CT" : "常驻";
-                string valTxt = (b.Category == BuffCatalogPolicy.CatAtk || b.Category == BuffCatalogPolicy.CatCritRate ||
-                                 b.Category == BuffCatalogPolicy.CatCritDmg || b.Category == BuffCatalogPolicy.CatCtSpd ||
-                                 b.Category == BuffCatalogPolicy.CatDmgTaken || b.Category == BuffCatalogPolicy.CatNamedDebuff)
-                    ? $"{BuffCatalogPolicy.RawToPercent(b.Value1):0.#}%"
-                    : $"{b.Value1}";
-                rows.Add(new HudRow($"   • {b.TypeName} ({valTxt}) [{rem}]", HudRowTone.Neutral));
+                rows.Add(new HudRow("== 敌方 Debuff/Buff 倒计时 ==", HudRowTone.Enemy));
+                foreach (var u in enemies)
+                {
+                    AppendUnitBuffSection(rows, u, maxGroupedLines: 6);
+                }
             }
         }
+
+        // 2. Show living allies below
+        var allies = snap.Units.Where(u => !u.IsDead && u.IsPlayer).OrderBy(u => u.SlotIndex).ToList();
+        if (allies.Count > 0)
+        {
+            rows.Add(new HudRow("== 我方 Buff 倒计时 ==", HudRowTone.Ally));
+            foreach (var u in allies)
+            {
+                AppendUnitBuffSection(rows, u, maxGroupedLines: 5);
+            }
+        }
+    }
+
+    private static void AppendUnitBuffSection(List<HudRow> rows, UnitSnapshot u, int maxGroupedLines)
+    {
+        var (atkPct, crtPct, crtDmgPct, ctRedPct, dmgTakenPct, namedPct, _, _, overRush) =
+            BuffCatalogPolicy.SummarizeUnitBuffs(u.Buffs);
+        string side = u.IsPlayer ? "我" : "敌";
+        string header;
+        if (u.IsPlayer)
+        {
+            header = $"[{side}{u.SlotIndex + 1}] {Trunc(u.Name, 10)} (Buff数:{u.Buffs.Count}) " +
+                     $"ATK+{atkPct:0}% 暴率+{crtPct:0}% 暴伤+{crtDmgPct:0}% CT-{ctRedPct:0}%" +
+                     (Math.Abs(dmgTakenPct) > 0.5 ? $" 易伤+{dmgTakenPct:0}%" : "") +
+                     (Math.Abs(namedPct) > 0.5 ? $" 异名+{namedPct:0}%" : "") +
+                     (overRush ? " [OverRush]" : "");
+        }
+        else
+        {
+            header = $"[{side}{u.SlotIndex + 1}] {Trunc(u.Name, 10)} (Buff数:{u.Buffs.Count}) " +
+                     $"易伤+{dmgTakenPct:0}% 异名+{namedPct:0}%" +
+                     (Math.Abs(atkPct) > 0.5 ? $" ATK+{atkPct:0}%" : "") +
+                     (Math.Abs(ctRedPct) > 0.5 ? $" CT-{ctRedPct:0}%" : "");
+        }
+        rows.Add(new HudRow(header, u.IsPlayer ? HudRowTone.Ally : HudRowTone.Enemy));
+
+        // Prioritize timed buffs (0 < RemainingCt < 9000) over permanent passives (9999),
+        // and collapse identical (SkillType, RemainingCt) stacks into "30%×4=+120%" for clarity.
+        var grouped = u.Buffs
+            .Where(b => (b.RemainingCt > 0 && b.RemainingCt < 9000) || BuffCatalogPolicy.EffectiveRawValue(b) != 0)
+            .GroupBy(b => (b.SkillType, b.TypeName, b.Category, IsPerm: b.RemainingCt <= 0 || b.RemainingCt >= 9000, RemCt: b.RemainingCt >= 9000 ? 0 : b.RemainingCt))
+            .OrderBy(g => g.Key.IsPerm ? 1 : 0)
+            .ThenBy(g => g.Key.RemCt <= 0 ? 9999 : g.Key.RemCt)
+            .ThenByDescending(g => g.Sum(x => Math.Abs(BuffCatalogPolicy.EffectiveRawValue(x))))
+            .Take(maxGroupedLines);
+
+        foreach (var g in grouped)
+        {
+            string rem = (!g.Key.IsPerm && g.Key.RemCt > 0) ? $"余{g.Key.RemCt}CT" : "常驻";
+            bool isPctCat = g.Key.Category == BuffCatalogPolicy.CatAtk || g.Key.Category == BuffCatalogPolicy.CatCritRate ||
+                            g.Key.Category == BuffCatalogPolicy.CatCritDmg || g.Key.Category == BuffCatalogPolicy.CatCtSpd ||
+                            g.Key.Category == BuffCatalogPolicy.CatDmgTaken || g.Key.Category == BuffCatalogPolicy.CatNamedDebuff;
+            int cnt = g.Count();
+            int sumRaw = g.Sum(x => BuffCatalogPolicy.EffectiveRawValue(x));
+            int singleRaw = BuffCatalogPolicy.EffectiveRawValue(g.First());
+            string valTxt;
+            if (isPctCat)
+            {
+                double sumPct = BuffCatalogPolicy.RawToPercent(sumRaw);
+                if (cnt > 1)
+                    valTxt = $"{BuffCatalogPolicy.RawToPercent(singleRaw):0.#}%×{cnt}={sumPct:0.#}%";
+                else
+                    valTxt = $"{sumPct:0.#}%";
+            }
+            else
+            {
+                valTxt = cnt > 1 ? $"{singleRaw}×{cnt}" : $"{singleRaw}";
+            }
+            rows.Add(new HudRow($"   • {g.Key.TypeName} ({valTxt}) [{rem}]", HudRowTone.Neutral));
+        }
+    }
+
+    /// <summary>
+    /// Clamp scroll offset cleanly to [0, max(0, totalRows - visibleRows)] so the panel
+    /// NEVER scrolls when all content fits and NEVER scrolls down to a 1-line stub.
+    /// </summary>
+    public static int ClampScrollRow(int requestedScroll, int totalRows, int visibleRows)
+    {
+        if (totalRows <= 0 || visibleRows <= 0) return 0;
+        int maxScroll = Math.Max(0, totalRows - visibleRows);
+        if (requestedScroll < 0) return 0;
+        if (requestedScroll > maxScroll) return maxScroll;
+        return requestedScroll;
+    }
+
+    /// <summary>
+    /// Hit-test Unity screen-space mouse coordinates (origin bottom-left) against the top-right HUD panel.
+    /// Prevents global mouse-wheel scrolling elsewhere in the game from moving the HUD.
+    /// </summary>
+    public static bool IsPointInsideTopRightPanel(
+        float mouseX,
+        float mouseY,
+        float screenW,
+        float screenH,
+        float panelW,
+        float panelH,
+        float margin = 12f)
+    {
+        if (panelW <= 0f || panelH <= 0f || screenW <= 0f || screenH <= 0f) return false;
+        float right = screenW - margin;
+        float left = right - panelW;
+        float top = screenH - margin;
+        float bottom = top - panelH;
+        return mouseX >= left && mouseX <= right && mouseY >= bottom && mouseY <= top;
     }
 
     /// <summary>

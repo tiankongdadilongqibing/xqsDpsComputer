@@ -50,6 +50,7 @@ public static class OverlayUGUI
     private static float _lastRefresh;
     private static bool _scrollDirty;
     private static int _scrollRow;
+    private static int _maxScrollRow;
     private static float _panelWidth = 560f;
     private static float _panelHeight = 120f;
 
@@ -159,16 +160,33 @@ public static class OverlayUGUI
         if (f8 && !_prevF8) { View = HudViewMode.Summary; Visible = true; _scrollRow = 0; }
         if (f9 && !_prevF9) { Visible = !Visible; }
         if (f10 && !_prevF10) { ShowEnemies = !ShowEnemies; }
-        if (pgUp && !_prevPgUp) { _scrollRow = Math.Max(0, _scrollRow - 4); _scrollDirty = true; }
-        if (pgDn && !_prevPgDn) { _scrollRow += 4; _scrollDirty = true; }
+        if (pgUp && !_prevPgUp)
+        {
+            int next = Math.Max(0, _scrollRow - 4);
+            if (next != _scrollRow) { _scrollRow = next; _scrollDirty = true; }
+        }
+        if (pgDn && !_prevPgDn)
+        {
+            int next = Math.Min(_maxScrollRow, _scrollRow + 4);
+            if (next != _scrollRow) { _scrollRow = next; _scrollDirty = true; }
+        }
 
         try
         {
             float wheel = Input.mouseScrollDelta.y;
-            if (Visible && Math.Abs(wheel) > 0.05f)
+            if (Visible && _maxScrollRow > 0 && Math.Abs(wheel) > 0.05f)
             {
-                _scrollRow = Math.Max(0, _scrollRow + (wheel > 0f ? -3 : 3));
-                _scrollDirty = true;
+                var mp = Input.mousePosition;
+                if (HudFormatPolicy.IsPointInsideTopRightPanel(mp.x, mp.y, Screen.width, Screen.height, _panelWidth, _panelHeight, 12f))
+                {
+                    int delta = wheel > 0f ? -3 : 3;
+                    int next = Math.Max(0, Math.Min(_maxScrollRow, _scrollRow + delta));
+                    if (next != _scrollRow)
+                    {
+                        _scrollRow = next;
+                        _scrollDirty = true;
+                    }
+                }
             }
         }
         catch { }
@@ -233,7 +251,17 @@ public static class OverlayUGUI
         float maxPanelH = Math.Max(220f, Screen.height * 0.86f);
         float maxContentH = maxPanelH - Pad * 2f;
 
-        if (_scrollRow >= rows.Count) _scrollRow = Math.Max(0, rows.Count - 1);
+        // Compute conservative visible row capacity and strictly clamp _scrollRow so content
+        // never scrolls away when everything fits on screen (and never leaves a 1-row stub).
+        int estVisibleRows = Math.Max(1, (int)Math.Floor(maxContentH / BaseRowHeight) - 1);
+        _maxScrollRow = Math.Max(0, rows.Count - estVisibleRows);
+        _scrollRow = HudFormatPolicy.ClampScrollRow(_scrollRow, rows.Count, estVisibleRows);
+
+        // Always keep panel frame strictly pinned to top-right screen bounds
+        _panelRt.anchorMin = new Vector2(1f, 1f);
+        _panelRt.anchorMax = new Vector2(1f, 1f);
+        _panelRt.pivot = new Vector2(1f, 1f);
+        _panelRt.anchoredPosition = new Vector2(-12f, -12f);
 
         // Reserve 1 footer row if scrolled or if rows overflow screen height
         EnsurePool(Math.Min(MaxPoolRows, rows.Count + 2));
@@ -317,6 +345,18 @@ public static class OverlayUGUI
             y += prefH;
             rendered++;
             poolIdx++;
+        }
+
+        // Refine _maxScrollRow using true measured visible row count so non-overflowing panels never scroll
+        if (firstIdx == 0 && !truncatedBottom)
+        {
+            _maxScrollRow = 0;
+            _scrollRow = 0;
+        }
+        else if (rendered > 0)
+        {
+            _maxScrollRow = Math.Max(0, rows.Count - rendered);
+            if (_scrollRow > _maxScrollRow) _scrollRow = _maxScrollRow;
         }
 
         // If scrolled or truncated, render a clear scroll hint line inside the panel

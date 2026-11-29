@@ -13,7 +13,7 @@ namespace BehaviorTests;
 
 internal static class Program
 {
-    private const int ExpectedCases = 64;
+    private const int ExpectedCases = 68;
 
     private static int _passed;
     private static int _failed;
@@ -949,6 +949,83 @@ internal static class Program
             var snap = new TickSnapshot { Ct = 10, MaxCt = 180, Wave = 1 };
             var rows = HudFormatPolicy.BuildRows(HudViewMode.Timeline, "B-adv-1", "S", true, true, snap, null, null, null, null, store.LiveAdvisorHint);
             True(rows.Any(r => r.Tone == HudRowTone.Highlight && r.Text.Contains("ATTACK+Carry:EX2")));
+        });
+
+        Case("buff.dynamic_426_447_30007_matches_live_0005_log", () =>
+        {
+            // Verified against real B-261129-232004-0005.jsonl CT=28 Unison (actual_EF=24.55..24.64 vs 16.40*1.50=24.60):
+            // 426 DmgUpAllyRateBit (v1=600, v2=2, v3=5 Human|Demon) x 5 allies = 3000 (30%) per stack
+            int eff426 = BuffCatalogPolicy.ComputeDynamicEffectiveValue(426, 600, 2, 5, 0, matchingAllyCount: 5, casterExplosionLv: 0);
+            Eq(3000, eff426);
+            // 447 DmgUpExplosionLv (v1=3000, v2=500, v3=8000): Lv0 -> 3000 (30%), Lv10 -> 8000 (80% cap)
+            Eq(3000, BuffCatalogPolicy.ComputeDynamicEffectiveValue(447, 3000, 500, 8000, 0, 0, casterExplosionLv: 0));
+            Eq(8000, BuffCatalogPolicy.ComputeDynamicEffectiveValue(447, 3000, 500, 8000, 0, 0, casterExplosionLv: 10));
+            // SubRace=377 (Human=1) matches bitmask 5 (Human|Demon)
+            True(BuffCatalogPolicy.UnitMatchesBitmask(2, 5, attrType: 4, camp: 2, subRaces: new[] { 1 }));
+            True(!BuffCatalogPolicy.UnitMatchesBitmask(2, 5, attrType: 4, camp: 2, subRaces: null));
+
+            var enemyBuffs = new List<BuffSnapshot>();
+            for (int i = 0; i < 3; i++) enemyBuffs.Add(new BuffSnapshot { SkillType = 404, Value1 = 8000, RemainingCt = 19 });
+            for (int i = 0; i < 22; i++) enemyBuffs.Add(new BuffSnapshot { SkillType = 426, Value1 = 600, EffectiveValue = 3000, RemainingCt = 19 });
+            for (int i = 0; i < 8; i++) enemyBuffs.Add(new BuffSnapshot { SkillType = 447, Value1 = 3000, EffectiveValue = 8000, RemainingCt = 19 });
+            enemyBuffs.Add(new BuffSnapshot { SkillType = 414, Value1 = 5000, RemainingCt = 19 });
+
+            var (_, _, _, _, dmgTakenPct, namedPct, _, _, _) = BuffCatalogPolicy.SummarizeUnitBuffs(enemyBuffs);
+            Near(1540.0, dmgTakenPct, 1e-6, "3*80 + 22*30 + 8*80 = 1540% -> E=16.40");
+            Near(50.0, namedPct, 1e-6, "Target = +50% -> F=1.50");
+            var br = DamageFormulaPolicy.BuildBrackets(100, 0, false, 0, 0, 0, false, 0, dmgTakenPct, 0, namedPct, 1, 101, 0, 0, 0);
+            Near(24.60, br.E_DmgTakenMult * br.F_NamedDebuffMult, 1e-4);
+        });
+
+        Case("hud.buffs_view_shows_enemy_countdowns_first_and_groups_stacks", () =>
+        {
+            var snap = new TickSnapshot
+            {
+                Ct = 15, MaxCt = 30, Wave = 1,
+                PlayerTeam = new TeamSnapshot { Hp = 50000, MaxHp = 50000, ExGauge = 200, MaxExGauge = 400 },
+                EnemyTeam = new TeamSnapshot { Hp = 500000, MaxHp = 500000 },
+                Units = new List<UnitSnapshot>
+                {
+                    new UnitSnapshot
+                    {
+                        SlotIndex = 0, IsPlayer = true, Name = "Ally1",
+                        Buffs = new List<BuffSnapshot> { new BuffSnapshot { SkillType = 300, TypeName = "ATK+", Category = BuffCatalogPolicy.CatAtk, Value1 = 30000, RemainingCt = 20 } }
+                    },
+                    new UnitSnapshot
+                    {
+                        SlotIndex = 0, IsPlayer = false, Name = "BossEnemy",
+                        Buffs = new List<BuffSnapshot>
+                        {
+                            new BuffSnapshot { SkillType = 426, TypeName = "友方数易伤", Category = BuffCatalogPolicy.CatDmgTaken, Value1 = 600, EffectiveValue = 3000, RemainingCt = 12 },
+                            new BuffSnapshot { SkillType = 426, TypeName = "友方数易伤", Category = BuffCatalogPolicy.CatDmgTaken, Value1 = 600, EffectiveValue = 3000, RemainingCt = 12 },
+                            new BuffSnapshot { SkillType = 414, TypeName = "標的(+50%)", Category = BuffCatalogPolicy.CatNamedDebuff, Value1 = 5000, RemainingCt = 8 },
+                        }
+                    }
+                }
+            };
+            var rows = HudFormatPolicy.BuildRows(HudViewMode.Buffs, "B-buff-1", "30CT", true, true, snap, null, null, null, null);
+            int enemyIdx = rows.FindIndex(r => r.Text.Contains("[敌1] BossEnemy"));
+            int allyIdx = rows.FindIndex(r => r.Text.Contains("[我1] Ally1"));
+            True(enemyIdx >= 0 && allyIdx > enemyIdx, "enemy buffs must render ABOVE ally buffs so they are never cut off");
+            True(rows.Any(r => r.Text.Contains("易伤+60%") && r.Text.Contains("异名+50%")), "enemy header must show accurate effective vulnerability");
+            True(rows.Any(r => r.Text.Contains("30%×2=60%") && r.Text.Contains("余12CT")), "duplicate enemy debuff stacks must collapse with count");
+            True(rows.Any(r => r.Text.Contains("標的(+50%)") && r.Text.Contains("余8CT")), "enemy debuff countdown must be visible");
+        });
+
+        Case("hud.scroll_clamp_prevents_scrolling_when_content_fits", () =>
+        {
+            Eq(0, HudFormatPolicy.ClampScrollRow(10, totalRows: 15, visibleRows: 25), "must clamp to 0 when all rows fit");
+            Eq(0, HudFormatPolicy.ClampScrollRow(-5, totalRows: 40, visibleRows: 20), "negative scroll clamps to 0");
+            Eq(20, HudFormatPolicy.ClampScrollRow(99, totalRows: 40, visibleRows: 20), "max scroll keeps last page full");
+            Eq(8, HudFormatPolicy.ClampScrollRow(8, totalRows: 40, visibleRows: 20));
+        });
+
+        Case("hud.mouse_wheel_hit_test_restricts_to_panel_rect", () =>
+        {
+            // Screen 1280x720, panel 560x300 at top-right (margin 12): X in [708, 1268], Y in [408, 708]
+            True(HudFormatPolicy.IsPointInsideTopRightPanel(900, 600, 1280, 720, 560, 300), "cursor inside panel");
+            True(!HudFormatPolicy.IsPointInsideTopRightPanel(400, 360, 1280, 720, 560, 300), "cursor in game center must NOT scroll HUD");
+            True(!HudFormatPolicy.IsPointInsideTopRightPanel(900, 100, 1280, 720, 560, 300), "cursor in bottom command bar must NOT scroll HUD");
         });
     }
 }

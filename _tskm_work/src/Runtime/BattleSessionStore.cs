@@ -307,7 +307,7 @@ public sealed class BattleSessionStore
             {
                 var ba = ua.Buffs[j];
                 var bb = ub.Buffs[j];
-                if (ba.SkillType != bb.SkillType || ba.Value1 != bb.Value1 || ba.RemainingCt != bb.RemainingCt)
+                if (ba.SkillType != bb.SkillType || ba.Value1 != bb.Value1 || ba.EffectiveValue != bb.EffectiveValue || ba.RemainingCt != bb.RemainingCt)
                     return false;
             }
         }

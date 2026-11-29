@@ -394,23 +394,53 @@ internal static class GameStateReader
             {
                 var ef = effects[i];
                 if (ef == null) continue;
+                try
+                {
+                    if (ef.IsEffectSuppressed || ef.IsProhibited) continue;
+                }
+                catch { }
                 int st = (int)ef.Type;
                 var (label, cat) = BuffCatalogPolicy.DescribeSkillType(st);
                 int srcId = 0;
+                int casterExpLv = 0;
                 try
                 {
-                    if (GameRef.IsAlive(ef.Note) && ef.Note.UnitData != null)
-                        srcId = ef.Note.UnitData.Id;
+                    if (GameRef.IsAlive(ef.Note))
+                    {
+                        if (ef.Note.UnitData != null) srcId = ef.Note.UnitData.Id;
+                        casterExpLv = ef.Note.explosionLv;
+                    }
                 }
                 catch { }
+
+                int v1 = ef.SkillValue1;
+                int v2 = ef.SkillValue2;
+                int v3 = 0;
+                int gameEffVal = 0;
+                try { v3 = ef.SkillValue3; } catch { }
+                try { gameEffVal = ef.SkillEffectValue; } catch { }
+
+                int matchCount = 0;
+                if (gameEffVal <= 0 && (st == 426 || st == 30007 || st == 30052 || st == 30009))
+                {
+                    int mode = st == 30009 ? 2 : v2;
+                    int bitmask = st == 30009 ? v2 : v3;
+                    matchCount = CountMatchingPlayerAllies(mode, bitmask);
+                }
+
+                int effVal = BuffCatalogPolicy.ComputeDynamicEffectiveValue(
+                    st, v1, v2, v3, gameEffVal, matchCount, casterExpLv);
+
                 list.Add(new BuffSnapshot
                 {
                     EffectId = ef.ID,
                     SkillType = st,
                     TypeName = label,
                     Category = cat,
-                    Value1 = ef.SkillValue1,
-                    Value2 = ef.SkillValue2,
+                    Value1 = v1,
+                    Value2 = v2,
+                    Value3 = v3,
+                    EffectiveValue = effVal,
                     RemainingCt = ef.Time,
                     MaxCt = ef.TimeMax,
                     TimeType = (int)ef.TimeType,
@@ -420,6 +450,48 @@ internal static class GameStateReader
         }
         catch { }
         return list;
+    }
+
+    private static int CountMatchingPlayerAllies(int mode, int bitmask)
+    {
+        try
+        {
+            var main = CurrentBattleMain;
+            if (GameRef.IsNull(main) || main.playerNotes == null) return 1;
+            int count = 0;
+            for (int i = 0; i < main.playerNotes.Count; i++)
+            {
+                var pn = main.playerNotes[i];
+                if (GameRef.IsNull(pn) || pn.isDead || pn.UnitData == null) continue;
+                int attr = pn.UnitData.AttrType;
+                int camp = pn.UnitData.Camp;
+                List<int> subRaces = null;
+                try
+                {
+                    var pEffs = pn.SkillEffectList;
+                    if (pEffs != null)
+                    {
+                        for (int j = 0; j < pEffs.Count; j++)
+                        {
+                            var pe = pEffs[j];
+                            if (pe != null && (int)pe.Type == 377 && pe.SkillValue1 > 0) // SubRace
+                            {
+                                subRaces ??= new List<int>(2);
+                                subRaces.Add(pe.SkillValue1);
+                            }
+                        }
+                    }
+                }
+                catch { }
+                if (BuffCatalogPolicy.UnitMatchesBitmask(mode, bitmask, attr, camp, subRaces))
+                    count++;
+            }
+            return count > 0 ? count : 1;
+        }
+        catch
+        {
+            return 1;
+        }
     }
 
     public static bool IsPlayerNote(TSKBattleNote note)

@@ -277,8 +277,10 @@ public static class JsonlSerializer
               .Append(",\"name\":").Append(JsonText.Q(b.TypeName))
               .Append(",\"cat\":").Append(JsonText.Q(b.Category))
               .Append(",\"val\":").Append(b.Value1)
-              .Append(",\"val2\":").Append(b.Value2)
-              .Append(",\"rem_ct\":").Append(b.RemainingCt)
+              .Append(",\"val2\":").Append(b.Value2);
+            if (b.Value3 != 0) sb.Append(",\"val3\":").Append(b.Value3);
+            if (b.EffectiveValue > 0 && b.EffectiveValue != b.Value1) sb.Append(",\"eff_val\":").Append(b.EffectiveValue);
+            sb.Append(",\"rem_ct\":").Append(b.RemainingCt)
               .Append(",\"max_ct\":").Append(b.MaxCt)
               .Append(",\"src\":").Append(b.SourceUnitId)
               .Append('}');
