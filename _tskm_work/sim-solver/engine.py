@@ -370,6 +370,7 @@ class BattleState:
     rng_cursor: int = 0
     return_ct_cursor: int = 0
     enemy_rng_cursor: int = 0
+    _over_rush_cap: Optional[int] = None
 
     def clone(self) -> "BattleState":
         return BattleState(
@@ -409,12 +410,18 @@ class BattleState:
             rng_cursor=self.rng_cursor,
             return_ct_cursor=self.return_ct_cursor,
             enemy_rng_cursor=self.enemy_rng_cursor,
+            _over_rush_cap=self._over_rush_cap,
         )
 
+    def refresh_over_rush_cap(self) -> int:
+        cap = OVER_RUSH_CAP if any(u.has_over_rush() for u in self.allies) else STANDARD_RUSH_CAP
+        self._over_rush_cap = cap
+        return cap
+
     def over_rush_cap(self) -> int:
-        if any(u.has_over_rush() for u in self.allies):
-            return OVER_RUSH_CAP
-        return STANDARD_RUSH_CAP
+        if self._over_rush_cap is None:
+            return self.refresh_over_rush_cap()
+        return self._over_rush_cap
 
     def alive_allies(self) -> List[SimUnit]:
         return [u for u in self.allies if not u.dead]
@@ -520,10 +527,15 @@ def advance_to_next_event(state: BattleState) -> None:
                     u.ct_pos -= 1
             expired = u.tick_buffs()
             if u.is_player and expired:
+                over_rush_expired = False
                 for b in expired:
                     state.recent_expirations.append((state.ct, u.slot, b.skill_type, b.value))
+                    if b.skill_type == 30043:
+                        over_rush_expired = True
                 if len(state.recent_expirations) > 32:
                     state.recent_expirations = state.recent_expirations[-32:]
+                if over_rush_expired:
+                    state.refresh_over_rush_cap()
 
 
 def resolve_enemy_turn(
@@ -762,6 +774,8 @@ def _execute_ex_skill(
             targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
             for ally in targets:
                 ally.add_buff(et, val_scaled, dur)
+            if et == 30043 and targets:
+                state._over_rush_cap = OVER_RUSH_CAP
         elif et == 335:  # Self/Ally Charge
             targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
             for ally in targets:
@@ -927,8 +941,13 @@ def apply_player_decision(
                     u.ct_pos -= 1
                 expired = u.tick_buffs()
                 if u.is_player and expired:
+                    over_rush_expired = False
                     for b in expired:
                         state.recent_expirations.append((state.ct, u.slot, b.skill_type, b.value))
+                        if b.skill_type == 30043:
+                            over_rush_expired = True
+                    if over_rush_expired:
+                        state.refresh_over_rush_cap()
             new_ally = any(
                 not u.dead and not u.is_stun and u.ct_pos <= 0 and u.slot not in waiting_slots
                 for u in state.allies

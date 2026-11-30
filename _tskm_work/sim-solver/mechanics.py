@@ -144,21 +144,31 @@ def compute_battle_atk(stage_base_atk: float, atk_pct_sum: float, is_charging: b
     return max(1, ceiled + flat_atk)
 
 
+def _build_rush_mult_table() -> tuple:
+    table = [1.0] * (OVER_RUSH_CAP + 1)
+    pct = 0.0
+    for r in range(2, STANDARD_RUSH_CAP + 1):
+        pct += (r // 10) + 1
+        table[r] = 1.0 + pct / 100.0
+    max_over = OVER_RUSH_CAP - STANDARD_RUSH_CAP
+    for r in range(STANDARD_RUSH_CAP + 1, OVER_RUSH_CAP + 1):
+        over_steps = r - STANDARD_RUSH_CAP
+        table[r] = 1.0 + (pct + OVER_RUSH_EXTRA_PCT * (over_steps / max_over)) / 100.0
+    return tuple(table)
+
+
+_RUSH_MULT_TABLE = _build_rush_mult_table()
+
+
 def compute_rush_multiplier(rush_count: int, rush_cap: int = STANDARD_RUSH_CAP, extra_rush_pct: float = 0.0) -> float:
     if rush_count <= 1:
         return 1.0
-    cap = max(STANDARD_RUSH_CAP, rush_cap)
-    r = min(rush_count, cap)
-    pct = 0.0
-    std_lim = min(r, STANDARD_RUSH_CAP)
-    for i in range(2, std_lim + 1):
-        pct += (i // 10) + 1
-    if r > STANDARD_RUSH_CAP and cap > STANDARD_RUSH_CAP:
-        over_steps = r - STANDARD_RUSH_CAP
-        max_over = OVER_RUSH_CAP - STANDARD_RUSH_CAP
-        pct += OVER_RUSH_EXTRA_PCT * (over_steps / max_over)
-    pct += extra_rush_pct
-    return 1.0 + pct / 100.0
+    cap = STANDARD_RUSH_CAP if rush_cap <= STANDARD_RUSH_CAP else (OVER_RUSH_CAP if rush_cap >= OVER_RUSH_CAP else rush_cap)
+    r = rush_count if rush_count <= cap else cap
+    base = _RUSH_MULT_TABLE[r]
+    if extra_rush_pct == 0.0:
+        return base
+    return base + extra_rush_pct / 100.0
 
 
 @dataclass
