@@ -171,7 +171,7 @@ def compute_rush_multiplier(rush_count: int, rush_cap: int = STANDARD_RUSH_CAP, 
     return base + extra_rush_pct / 100.0
 
 
-@dataclass
+@dataclass(slots=True)
 class DamageBrackets:
     A: float = 1.0
     B: float = 1.0

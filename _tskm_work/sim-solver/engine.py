@@ -75,11 +75,127 @@ from skill_interpreter import (
 )
 
 
-@dataclass
+@dataclass(slots=True)
 class SimBuff:
     skill_type: int
     value: float
     rem_ct: int
+
+
+@dataclass(frozen=True)
+class StaticPassiveStats:
+    """Immutable pre-aggregated permanent passive buffs (rem_ct >= 999); shared by reference across clones."""
+    atk_pct: float = 0.0
+    crit_rate_pct: float = 0.0
+    crit_dmg_pct: float = 0.0
+    ct_red_pct: float = 0.0
+    weight_mod_pct: float = 0.0
+    dmg_taken_up_pct: float = 0.0
+    dmg_taken_down_pct: float = 0.0
+    ex_rate_pct: float = 0.0
+    has_over_rush: bool = False
+    named_debuffs: Tuple[Tuple[int, float], ...] = ()
+
+
+_EMPTY_STATIC_PASSIVES = StaticPassiveStats()
+
+# Map pure-additive timed buff opcodes to a single canonical category key for (cat, rem_ct) aggregation
+_ADDITIVE_BUFF_CANON: Dict[int, int] = {}
+for _et in ATK_UP_TYPES:
+    _ADDITIVE_BUFF_CANON[_et] = 300
+for _et in CRIT_RATE_TYPES:
+    _ADDITIVE_BUFF_CANON[_et] = 301
+for _et in CRIT_DMG_TYPES:
+    _ADDITIVE_BUFF_CANON[_et] = 357
+for _et in CT_RED_TYPES:
+    _ADDITIVE_BUFF_CANON[_et] = 302
+for _et in WEIGHT_UP_TYPES:
+    _ADDITIVE_BUFF_CANON[_et] = 303
+for _et in DMG_TAKEN_DOWN_TYPES:
+    _ADDITIVE_BUFF_CANON[_et] = 304
+for _et in DMG_TAKEN_UP_TYPES:
+    _ADDITIVE_BUFF_CANON[_et] = 404
+for _et in EX_RATE_BUFF_TYPES:
+    _ADDITIVE_BUFF_CANON[_et] = 339
+
+
+def build_static_passives(raw_buffs: List[Tuple[int, float, int]]) -> Tuple[StaticPassiveStats, List[SimBuff]]:
+    """Split initial buffs into immutable StaticPassiveStats (rem_ct >= 999) and compact timed SimBuff list."""
+    atk = 0.0
+    crit_r = 0.0
+    crit_d = 0.0
+    ct_red = 0.0
+    weight = 0.0
+    dt_up = 0.0
+    dt_dn = 0.0
+    ex_r = 0.0
+    over_rush = False
+    named: Dict[int, float] = {}
+    timed: List[SimBuff] = []
+    timed_agg: Dict[Tuple[int, int], SimBuff] = {}
+
+    for bt, bv, brem in raw_buffs:
+        if brem <= 0 or brem >= 999:
+            if bt in ATK_UP_TYPES:
+                atk += bv
+            elif bt in CRIT_RATE_TYPES:
+                crit_r += bv
+            elif bt in CRIT_DMG_TYPES:
+                crit_d += bv
+            elif bt in CT_RED_TYPES:
+                ct_red += bv
+            elif bt == 402:
+                ct_red -= bv
+            elif bt in WEIGHT_UP_TYPES:
+                weight += bv
+            elif bt in DMG_TAKEN_UP_TYPES:
+                dt_up += bv
+            elif bt in DMG_TAKEN_DOWN_TYPES:
+                dt_dn += bv
+            elif bt in EX_RATE_BUFF_TYPES:
+                ex_r += bv
+            elif bt == 30043:
+                over_rush = True
+            elif bt in NAMED_DEBUFF_DEFAULTS:
+                eff = bv if bv > 0 else NAMED_DEBUFF_DEFAULTS[bt]
+                if bt not in named or eff > named[bt]:
+                    named[bt] = eff
+        else:
+            canon = _ADDITIVE_BUFF_CANON.get(bt)
+            if canon is not None:
+                key = (canon, brem)
+                existing = timed_agg.get(key)
+                if existing is not None:
+                    existing.value += bv
+                else:
+                    sb = SimBuff(canon, bv, brem)
+                    timed_agg[key] = sb
+                    timed.append(sb)
+            else:
+                timed.append(SimBuff(bt, bv, brem))
+
+    if (
+        atk == 0.0 and crit_r == 0.0 and crit_d == 0.0 and ct_red == 0.0
+        and weight == 0.0 and dt_up == 0.0 and dt_dn == 0.0 and ex_r == 0.0
+        and not over_rush and not named
+    ):
+        return _EMPTY_STATIC_PASSIVES, timed
+
+    return (
+        StaticPassiveStats(
+            atk_pct=atk,
+            crit_rate_pct=crit_r,
+            crit_dmg_pct=crit_d,
+            ct_red_pct=ct_red,
+            weight_mod_pct=weight,
+            dmg_taken_up_pct=dt_up,
+            dmg_taken_down_pct=dt_dn,
+            ex_rate_pct=ex_r,
+            has_over_rush=over_rush,
+            named_debuffs=tuple(sorted(named.items())),
+        ),
+        timed,
+    )
 
 
 @dataclass
@@ -103,7 +219,7 @@ class SimSkill:
     effects: List[SimEffect] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(slots=True)
 class SimUnit:
     slot: int
     is_player: bool
@@ -137,6 +253,18 @@ class SimUnit:
     skills: List[SimSkill] = field(default_factory=list)
     specific_skills: List[SimSkill] = field(default_factory=list)
     buffs: List[SimBuff] = field(default_factory=list)
+    static_passives: StaticPassiveStats = _EMPTY_STATIC_PASSIVES
+    _stats_dirty: bool = True
+    _c_atk: float = 0.0
+    _c_crit_rate: float = 0.0
+    _c_crit_dmg: float = 0.0
+    _c_ct_red: float = 0.0
+    _c_weight: float = 0.0
+    _c_dt_up: float = 0.0
+    _c_dt_dn: float = 0.0
+    _c_named: float = 0.0
+    _c_ex_rate: float = 0.0
+    _c_over_rush: bool = False
 
     def active_ex_skills(self) -> List[SimSkill]:
         """Return currently active EX1/EX2 list (automatically switching to specific_skills when awakening)."""
@@ -150,7 +278,7 @@ class SimUnit:
         return self.skills[:2]
 
     def clone(self) -> "SimUnit":
-        # Skills & sub_races are immutable during simulation; share reference for 20-40x speedup over deepcopy.
+        # Skills, sub_races, & static_passives are immutable during simulation; share reference for zero-copy clone.
         return SimUnit(
             slot=self.slot,
             is_player=self.is_player,
@@ -183,78 +311,202 @@ class SimUnit:
             sub_races=self.sub_races,
             skills=self.skills,
             specific_skills=self.specific_skills,
-            buffs=[SimBuff(b.skill_type, b.value, b.rem_ct) for b in self.buffs],
+            buffs=[SimBuff(b.skill_type, b.value, b.rem_ct) for b in self.buffs] if self.buffs else [],
+            static_passives=self.static_passives,
+            _stats_dirty=self._stats_dirty,
+            _c_atk=self._c_atk,
+            _c_crit_rate=self._c_crit_rate,
+            _c_crit_dmg=self._c_crit_dmg,
+            _c_ct_red=self._c_ct_red,
+            _c_weight=self._c_weight,
+            _c_dt_up=self._c_dt_up,
+            _c_dt_dn=self._c_dt_dn,
+            _c_named=self._c_named,
+            _c_ex_rate=self._c_ex_rate,
+            _c_over_rush=self._c_over_rush,
         )
 
+    def _recompute_stat_cache(self) -> None:
+        sp = self.static_passives
+        atk = sp.atk_pct
+        crit_r = sp.crit_rate_pct
+        crit_d = sp.crit_dmg_pct
+        ct_red = sp.ct_red_pct
+        weight = sp.weight_mod_pct
+        dt_up = sp.dmg_taken_up_pct
+        dt_dn = sp.dmg_taken_down_pct
+        ex_r = sp.ex_rate_pct
+        over_rush = sp.has_over_rush
+        named_seen = None
+        named_total = 0.0
+        if sp.named_debuffs:
+            named_seen = set()
+            for nt, nv in sp.named_debuffs:
+                named_seen.add(nt)
+                named_total += nv
+
+        for b in self.buffs:
+            st = b.skill_type
+            if st == 300:
+                atk += b.value
+            elif st == 302:
+                ct_red += b.value
+            elif st == 357:
+                crit_d += b.value
+            elif st == 404:
+                dt_up += b.value
+            elif st == 301:
+                crit_r += b.value
+            elif st == 303:
+                weight += b.value
+            elif st == 304:
+                dt_dn += b.value
+            elif st == 339:
+                ex_r += b.value
+            elif st == 402:
+                ct_red -= b.value
+            elif st == 30043:
+                over_rush = True
+            elif st in ATK_UP_TYPES:
+                atk += b.value
+            elif st in CRIT_RATE_TYPES:
+                crit_r += b.value
+            elif st in CRIT_DMG_TYPES:
+                crit_d += b.value
+            elif st in CT_RED_TYPES:
+                ct_red += b.value
+            elif st in WEIGHT_UP_TYPES:
+                weight += b.value
+            elif st in DMG_TAKEN_UP_TYPES:
+                dt_up += b.value
+            elif st in DMG_TAKEN_DOWN_TYPES:
+                dt_dn += b.value
+            elif st in EX_RATE_BUFF_TYPES:
+                ex_r += b.value
+            elif st in NAMED_DEBUFF_DEFAULTS:
+                if named_seen is None:
+                    named_seen = set()
+                if st not in named_seen:
+                    named_seen.add(st)
+                    named_total += b.value if b.value > 0 else NAMED_DEBUFF_DEFAULTS[st]
+
+        self._c_atk = atk
+        self._c_crit_rate = 100.0 if (self.crit_rate + crit_r) >= 100.0 else (self.crit_rate + crit_r)
+        self._c_crit_dmg = crit_d
+        self._c_ct_red = ct_red
+        self._c_weight = weight
+        self._c_dt_up = dt_up
+        self._c_dt_dn = dt_dn
+        self._c_named = named_total
+        self._c_ex_rate = ex_r
+        self._c_over_rush = over_rush
+        self._stats_dirty = False
+
     def atk_pct_sum(self) -> float:
-        return sum(b.value for b in self.buffs if b.skill_type in ATK_UP_TYPES)
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_atk
 
     def crit_rate_total(self) -> float:
-        return min(100.0, self.crit_rate + sum(b.value for b in self.buffs if b.skill_type in CRIT_RATE_TYPES))
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_crit_rate
 
     def crit_dmg_pct(self) -> float:
-        return sum(b.value for b in self.buffs if b.skill_type in CRIT_DMG_TYPES)
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_crit_dmg
 
     def ct_reduction_pct(self) -> float:
-        pos = sum(b.value for b in self.buffs if b.skill_type in CT_RED_TYPES)
-        neg = sum(b.value for b in self.buffs if b.skill_type == 402)
-        return pos - neg
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_ct_red
 
     def weight_mod_pct(self) -> float:
-        return sum(b.value for b in self.buffs if b.skill_type in WEIGHT_UP_TYPES)
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_weight
 
     def dmg_taken_up_pct(self) -> float:
-        return sum(b.value for b in self.buffs if b.skill_type in DMG_TAKEN_UP_TYPES)
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_dt_up
 
     def dmg_taken_down_pct(self) -> float:
-        return sum(b.value for b in self.buffs if b.skill_type in DMG_TAKEN_DOWN_TYPES)
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_dt_dn
 
     def named_debuff_pct(self) -> float:
-        seen = set()
-        total = 0.0
-        for b in self.buffs:
-            if b.skill_type in NAMED_DEBUFF_DEFAULTS and b.skill_type not in seen:
-                seen.add(b.skill_type)
-                total += b.value if b.value > 0 else NAMED_DEBUFF_DEFAULTS[b.skill_type]
-        return total
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_named
 
     def has_over_rush(self) -> bool:
-        return any(b.skill_type == 30043 for b in self.buffs)
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_over_rush
 
     def ex_rate_buff_sum(self) -> float:
-        return sum(b.value for b in self.buffs if b.skill_type in EX_RATE_BUFF_TYPES)
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_ex_rate
 
     def battle_atk(self) -> int:
-        return compute_battle_atk(self.base_atk, self.atk_pct_sum(), self.is_charge)
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return compute_battle_atk(self.base_atk, self._c_atk, self.is_charge)
 
     def add_buff(self, skill_type: int, value: float, duration_ct: int) -> None:
         if duration_ct <= 0:
             duration_ct = 999
+        self._stats_dirty = True
         if skill_type in NAMED_DEBUFF_DEFAULTS:
             for b in self.buffs:
                 if b.skill_type == skill_type:
-                    b.rem_ct = max(b.rem_ct, duration_ct)
-                    b.value = max(b.value, value)
+                    if duration_ct > b.rem_ct:
+                        b.rem_ct = duration_ct
+                    if value > b.value:
+                        b.value = value
                     return
-        self.buffs.append(SimBuff(skill_type=skill_type, value=value, rem_ct=duration_ct))
+            self.buffs.append(SimBuff(skill_type, value, duration_ct))
+            return
+
+        # Aggregate pure-additive timed buffs by (canonical_category, rem_ct) to prevent 100+ buff explosion
+        canon = _ADDITIVE_BUFF_CANON.get(skill_type)
+        if canon is not None:
+            for b in self.buffs:
+                if b.skill_type == canon and b.rem_ct == duration_ct:
+                    b.value += value
+                    return
+            self.buffs.append(SimBuff(canon, value, duration_ct))
+            return
+
+        self.buffs.append(SimBuff(skill_type, value, duration_ct))
 
     def tick_buffs(self) -> List[SimBuff]:
         """Advance buff durations by 1 CT and return any buffs that just expired."""
-        kept: List[SimBuff] = []
+        buffs = self.buffs
+        if not buffs:
+            return []
         expired: List[SimBuff] = []
-        for b in self.buffs:
-            if b.rem_ct >= 999:
+        kept: List[SimBuff] = []
+        for b in buffs:
+            rc = b.rem_ct
+            if rc >= 999:
                 kept.append(b)
-            elif b.rem_ct > 1:
-                b.rem_ct -= 1
+            elif rc > 1:
+                b.rem_ct = rc - 1
                 kept.append(b)
             else:
                 expired.append(b)
-        self.buffs = kept
+        if expired:
+            self.buffs = kept
+            self._stats_dirty = True
         return expired
 
 
-@dataclass
+@dataclass(slots=True)
 class SimSister:
     slot: int
     unit_id: int
@@ -303,7 +555,7 @@ class ActionDecision:
     logged_actors: List[int] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(slots=True)
 class SimSegmentDetail:
     hit_kind: str
     attacker_slot: int
@@ -332,7 +584,7 @@ class SimStepLog:
     segments: List[SimSegmentDetail] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(slots=True)
 class BattleState:
     ct: int = 0
     max_ct: int = 180
@@ -1287,6 +1539,7 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
         else:
             spec_skills.append(ss)
 
+    static_p, timed_b = build_static_passives(getattr(lu, "initial_buffs", []))
     return SimUnit(
         slot=lu.slot,
         is_player=lu.is_player,
@@ -1310,7 +1563,8 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
         sub_races=list(getattr(lu, "sub_races", [])),
         skills=base_skills,
         specific_skills=spec_skills,
-        buffs=[SimBuff(skill_type=bt, value=bv, rem_ct=br) for bt, bv, br in getattr(lu, "initial_buffs", [])],
+        buffs=timed_b,
+        static_passives=static_p,
     )
 
 
