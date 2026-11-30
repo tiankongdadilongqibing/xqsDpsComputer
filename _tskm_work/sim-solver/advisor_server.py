@@ -152,31 +152,46 @@ def compute_advice(
         time_budget_ms=time_budget_ms,
     )
 
-    # Extract distinct Top-2 first actions from top_candidates
+    # Extract distinct Top-2 first actions from top_candidates using tactical-fingerprint deduplication:
+    # if two plans differ ONLY by leader_slot and produce < 0.1% damage difference, keep only the better one
+    # so Rank 2 always presents a substantively different tactical alternative.
     recs: List[dict] = []
     seen_first = set()
+    seen_fingerprints: Dict[tuple, int] = {}
     baseline_dmg = max(1, res.top_candidates[-1].total_player_damage) if res.top_candidates else 1
 
     for cand in res.top_candidates:
         if not cand.history:
             continue
         first = cand.history[0]
-        action_str = format_decision(first.decision, unit_names)
+        dec = first.decision
+        action_str = format_decision(dec, unit_names)
         if action_str in seen_first:
             continue
+        fp = (
+            dec.kind,
+            tuple(sorted((int(k), int(v)) for k, v in (dec.ex_choices or {}).items() if int(v) > 0)),
+            int(dec.target_slot),
+        )
+        prev_dmg = seen_fingerprints.get(fp)
+        if prev_dmg is not None:
+            rel_diff = abs(cand.total_player_damage - prev_dmg) / float(max(prev_dmg, 1))
+            if rel_diff < 0.001:
+                continue
         seen_first.add(action_str)
+        seen_fingerprints[fp] = cand.total_player_damage
         rel_pct = ((cand.total_player_damage - baseline_dmg) / float(baseline_dmg)) * 100.0 if baseline_dmg > 0 else 0.0
         recs.append(
             {
                 "rank": len(recs) + 1,
                 "action": action_str,
-                "kind": first.decision.kind,
-                "leader_slot": first.decision.leader_slot,
-                "target_slot": first.decision.target_slot,
-                "ex_choices": first.decision.ex_choices,
+                "kind": dec.kind,
+                "leader_slot": dec.leader_slot,
+                "target_slot": dec.target_slot,
+                "ex_choices": dec.ex_choices,
                 "est_horizon_damage": cand.total_player_damage,
                 "est_gain_pct": round(rel_pct, 1),
-                "reason": first.decision.note or action_str,
+                "reason": dec.note or action_str,
             }
         )
         if len(recs) >= 2:

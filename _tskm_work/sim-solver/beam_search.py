@@ -349,7 +349,7 @@ def run_beam_search(
         explored_nodes=explored,
         elapsed_ms=round(elapsed_ms, 2),
         best_state=best,
-        top_candidates=all_candidates[:5],
+        top_candidates=all_candidates[:16],
         tt_pruned=tt_pruned,
     )
 

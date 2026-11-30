@@ -108,6 +108,44 @@ class AdvisorServerTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_midgame_5unit_full_unison_rank_diversity_and_p95_under_400ms(self) -> None:
+        # Worst-case midgame 5-unit Full Unison fixture: CT=8, 22CT remaining (>=18), full 400 EX, all 5 arrived
+        midgame_5u = {
+            "type": "tick_snapshot",
+            "battle_ref": "B-midgame-5u",
+            "ct": 8,
+            "max_ct": 30,
+            "wave": 1,
+            "phase": "CommandSelect",
+            "player_team": {"hp": 60000, "max_hp": 60000, "ex": 400, "max_ex": 400, "rush": 80},
+            "enemy_team": {"hp": 1_000_000_000, "max_hp": 1_000_000_000, "ex": 0, "stun": 4, "max_stun": 8},
+            "units": [
+                {"slot": 0, "is_player": True, "unit_id": 1001, "name": "Speed", "attr": 4, "role": 3, "base_atk": 4500, "crit": 60, "min_wt": 11, "max_wt": 13, "charge_wt": 9, "weight": 30, "base_ex_rate": 120, "ct_pos": 0},
+                {"slot": 1, "is_player": True, "unit_id": 1002, "name": "Support", "attr": 5, "role": 3, "base_atk": 3500, "crit": 30, "min_wt": 12, "max_wt": 15, "charge_wt": 9, "weight": 30, "base_ex_rate": 240, "ct_pos": 0},
+                {"slot": 2, "is_player": True, "unit_id": 1003, "name": "CarryA", "attr": 4, "role": 1, "base_atk": 6000, "crit": 70, "min_wt": 14, "max_wt": 17, "charge_wt": 9, "weight": 30, "base_ex_rate": 160, "ct_pos": 0},
+                {"slot": 3, "is_player": True, "unit_id": 1004, "name": "CarryB", "attr": 4, "role": 1, "base_atk": 6200, "crit": 75, "min_wt": 14, "max_wt": 17, "charge_wt": 9, "weight": 30, "base_ex_rate": 150, "ct_pos": 0},
+                {"slot": 4, "is_player": True, "unit_id": 1005, "name": "CarryC", "attr": 4, "role": 1, "base_atk": 5900, "crit": 70, "min_wt": 14, "max_wt": 17, "charge_wt": 9, "weight": 30, "base_ex_rate": 150, "ct_pos": 0},
+                {"slot": 0, "is_player": False, "unit_id": 9001, "name": "Boss0", "attr": 5, "role": 1, "base_atk": 1500, "min_wt": 18, "max_wt": 20, "weight": 60, "ct_pos": 12, "boss": True},
+                {"slot": 1, "is_player": False, "unit_id": 9002, "name": "Boss1", "attr": 5, "role": 1, "base_atk": 1500, "min_wt": 18, "max_wt": 20, "weight": 60, "ct_pos": 14, "boss": True},
+            ],
+        }
+        latencies: list[float] = []
+        last_resp = None
+        for _ in range(30):
+            t0 = time.perf_counter()
+            last_resp = compute_advice(midgame_5u, beam_width=64, horizon_ct=18, time_budget_ms=260.0)
+            latencies.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual(last_resp["status"], "ok")
+        latencies.sort()
+        p95 = latencies[int(len(latencies) * 0.95) - 1]
+        self.assertLess(p95, 400.0, f"Midgame 5-unit Full Unison P95 {p95:.1f}ms exceeded 400ms")
+
+        recs = last_resp["recommendations"]
+        self.assertEqual(len(recs), 2, "must return Top-2 distinct recommendations")
+        fp1 = (recs[0]["kind"], tuple(sorted((int(k), int(v)) for k, v in recs[0]["ex_choices"].items() if int(v) > 0)), recs[0]["target_slot"])
+        fp2 = (recs[1]["kind"], tuple(sorted((int(k), int(v)) for k, v in recs[1]["ex_choices"].items() if int(v) > 0)), recs[1]["target_slot"])
+        self.assertNotEqual(fp1, fp2, f"Rank 1 and Rank 2 must have distinct tactical fingerprints: {fp1} vs {fp2}")
+
 
 if __name__ == "__main__":
     unittest.main()
