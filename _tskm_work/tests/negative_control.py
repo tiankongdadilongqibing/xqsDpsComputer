@@ -154,6 +154,13 @@ MUTATIONS = [
         "_totalExOverflow += 0;",
         "session.ex_delta_tracks_exact_gain_spend_and_overflow",
     ),
+    (
+        "unison_enemy_divisor",
+        os.path.join("Policy", "DamageFormulaPolicy.cs"),
+        "int eff = (int)Math.Round((sumAtk * mod) / divisor);",
+        "int eff = (int)Math.Round(sumAtk * mod);",
+        "dmg.unison_effective_atk_divides_by_alive_enemies_and_party_mod",
+    ),
 ]
 
 

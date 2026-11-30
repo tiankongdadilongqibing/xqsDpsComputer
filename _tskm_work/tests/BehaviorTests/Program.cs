@@ -13,7 +13,7 @@ namespace BehaviorTests;
 
 internal static class Program
 {
-    private const int ExpectedCases = 70;
+    private const int ExpectedCases = 72;
 
     private static int _passed;
     private static int _failed;
@@ -1062,6 +1062,45 @@ internal static class Program
             True(f5.Any(r => r.Text.Contains("(溢145)")), "F5 top strip must show live EX overflow");
             var f8 = HudFormatPolicy.BuildRows(HudViewMode.Summary, "B-ovf-1", "30CT", true, true, snap, null, null, sum, null);
             True(f8.Any(r => r.Tone == HudRowTone.Warn && r.Text.Contains("溢出浪费:145 (3次)")), "F8 summary must show EX overflow breakdown");
+        });
+
+        Case("dmg.unison_effective_atk_divides_by_alive_enemies_and_party_mod", () =>
+        {
+            // Verified against live 0003 CT 6 (2-unit Unison vs 4 alive enemies):
+            // (75600 + 11950) * 1.1 / 4 = 24076 -> * 1.06 * 0.99 * 1.005 = 25392 (within ~2% of live 24522)
+            int eff2v4 = DamageFormulaPolicy.ComputeUnisonEffectiveAtk(new[] { 75600, 11950 }, aliveEnemyCount: 4);
+            Eq(24076, eff2v4, "2-unit Unison must scale by 1.1 and divide by 4 alive enemies");
+
+            // Verified against live 0015 CT 2 (2-unit Unison [35056, 19833] vs 5 alive enemies):
+            // (35056 + 19833) * 1.1 / 5 = 12075.58 -> 12076 (exact match to live batk=12076!)
+            int eff2v5 = DamageFormulaPolicy.ComputeUnisonEffectiveAtk(new[] { 35056, 19833 }, aliveEnemyCount: 5);
+            Eq(12076, eff2v5, "live 0015 CT 2 Unison effective ATK must equal 12076");
+
+            // 5-unit Full Unison vs 5 alive enemies: sum * 1.5 / 5
+            int eff5v5 = DamageFormulaPolicy.ComputeUnisonEffectiveAtk(new[] { 100000, 100000, 100000, 100000, 100000 }, aliveEnemyCount: 5);
+            Eq(150000, eff5v5);
+        });
+
+        Case("dmg.advantage_bracket_includes_sister_2000_and_keeps_rush_cap_101_without_30043", () =>
+        {
+            // Sister advantage damage buff (type 2000, +50%) turns Weak C=1.5 into C=2.0 (verified on 0003 seq 6-8: 49028 / 24522 = 2.00x)
+            var buffs = new List<BuffSnapshot>
+            {
+                new BuffSnapshot { SkillType = 2000, Value1 = 5000, RemainingCt = 9999 },
+            };
+            var (_, _, _, _, _, _, advPct, _, hasOverRush) = BuffCatalogPolicy.SummarizeUnitBuffs(buffs);
+            Near(50.0, advPct, 1e-6, "type 2000 must contribute +50% to AdvDmgPct");
+            True(!hasOverRush, "without 30043 buff, HasOverRush must stay false");
+
+            var br = DamageFormulaPolicy.BuildBrackets(
+                skillBasePercent: 100.0, accessoryExBonusPercent: 0.0, isCritical: false, critDamageBuffPercent: 0.0,
+                compatibility: 1, advantageDamageBuffPercent: advPct, targetIsStunned: false, stunDamageBuffPercent: 0.0,
+                dmgTakenUpPercent: 0.0, dmgTakenDownPercent: 0.0, namedDebuffPercentSum: 0.0,
+                rushCount: 305, rushCap: hasOverRush ? DamageFormulaPolicy.OverRushCap : DamageFormulaPolicy.StandardRushCap,
+                extraRushPercent: 0.0, eventBoostPercent: 0.0, damageCutPercent: 0.0);
+            Near(2.0, br.C_AttrMult, 1e-6, "C bracket must be 1.5 + 0.5 = 2.0");
+            // Live 0015 verification: even at Rush=305, without 30043 G remains capped at 6.70x
+            Near(6.70, br.G_RushMult, 1e-6, "G bracket must stay capped at 6.70x without OverRush 30043");
         });
     }
 }

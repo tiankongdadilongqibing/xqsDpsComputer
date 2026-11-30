@@ -118,6 +118,7 @@ internal static class DamageHooks
                 {
                     try
                     {
+                        var participantAtks = new System.Collections.Generic.List<int>(5);
                         var main = GameStateReader.CurrentBattleMain;
                         if (GameRef.IsAlive(main) && GameRef.IsAlive(main.battleAttack))
                         {
@@ -125,25 +126,45 @@ internal static class DamageHooks
                             if (uList == null || uList.Count < 2) uList = main.battleAttack.attackerList;
                             if (uList != null && uList.Count >= 2)
                             {
-                                long sumAtk = 0;
                                 for (int i = 0; i < uList.Count; i++)
                                 {
                                     var n = uList[i];
-                                    if (GameRef.IsAlive(n)) sumAtk += n.GetAttack(false);
+                                    if (GameRef.IsAlive(n)) participantAtks.Add(n.GetAttack(false));
                                 }
-                                int aliveEnemies = 0;
-                                if (GameRef.IsAlive(defender) && GameRef.IsAlive(defender.Team) && defender.Team.NoteList != null)
-                                {
-                                    for (int i = 0; i < defender.Team.NoteList.Count; i++)
-                                    {
-                                        var en = defender.Team.NoteList[i];
-                                        if (GameRef.IsAlive(en) && !en.isDead) aliveEnemies++;
-                                    }
-                                }
-                                if (aliveEnemies <= 0) aliveEnemies = 1;
-                                double mod = DamageFormulaPolicy.UnisonPartySizeMultiplier(uList.Count);
-                                snap.AttackerBattleAtk = (int)Math.Round((sumAtk * mod) / aliveEnemies);
                             }
+                        }
+                        // Fallback when attackerUnisonList is already cleared during SetUnisonDamageValue:
+                        // collect all alive, non-stunned allies at 0 CT on the attacking team.
+                        if (participantAtks.Count < 2 && GameRef.IsAlive(attacker.Team) && attacker.Team.NoteList != null)
+                        {
+                            participantAtks.Clear();
+                            for (int i = 0; i < attacker.Team.NoteList.Count; i++)
+                            {
+                                var ally = attacker.Team.NoteList[i];
+                                if (GameRef.IsAlive(ally) && !ally.isDead && !ally.isStun && (ally.isArrive || ally.GetNoteCount <= 0))
+                                {
+                                    participantAtks.Add(ally.GetAttack(false));
+                                }
+                            }
+                        }
+                        if (participantAtks.Count == 0 && snap.AttackerBattleAtk > 0)
+                        {
+                            participantAtks.Add(snap.AttackerBattleAtk);
+                        }
+
+                        int aliveEnemies = 0;
+                        if (GameRef.IsAlive(defender) && GameRef.IsAlive(defender.Team) && defender.Team.NoteList != null)
+                        {
+                            for (int i = 0; i < defender.Team.NoteList.Count; i++)
+                            {
+                                var en = defender.Team.NoteList[i];
+                                if (GameRef.IsAlive(en) && !en.isDead) aliveEnemies++;
+                            }
+                        }
+                        if (aliveEnemies <= 0) aliveEnemies = 1;
+                        if (participantAtks.Count > 0)
+                        {
+                            snap.AttackerBattleAtk = DamageFormulaPolicy.ComputeUnisonEffectiveAtk(participantAtks, aliveEnemies);
                         }
                     }
                     catch { }

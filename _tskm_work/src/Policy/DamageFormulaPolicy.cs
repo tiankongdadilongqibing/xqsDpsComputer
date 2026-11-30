@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using TskAnalyzer.Model;
 
 namespace TskAnalyzer.Policy;
@@ -163,6 +164,24 @@ public static class DamageFormulaPolicy
             >= 5 => 1.5,
             _ => 1.0,
         };
+    }
+
+    /// <summary>
+    /// Unison Attack per-target effective ATK:
+    ///   (sum(participantBattleAtks) * UnisonPartySizeMultiplier(count)) / max(1, aliveEnemyCount).
+    /// </summary>
+    public static int ComputeUnisonEffectiveAtk(IReadOnlyList<int> participantBattleAtks, int aliveEnemyCount)
+    {
+        if (participantBattleAtks == null || participantBattleAtks.Count == 0) return 1;
+        long sumAtk = 0;
+        for (int i = 0; i < participantBattleAtks.Count; i++)
+        {
+            if (participantBattleAtks[i] > 0) sumAtk += participantBattleAtks[i];
+        }
+        int divisor = aliveEnemyCount > 0 ? aliveEnemyCount : 1;
+        double mod = UnisonPartySizeMultiplier(participantBattleAtks.Count);
+        int eff = (int)Math.Round((sumAtk * mod) / divisor);
+        return eff < 1 ? 1 : eff;
     }
 
     /// <summary>Rumble Attack party size multiplier (1->2.0, 2->2.2, 3->2.4, 4->2.6).</summary>
