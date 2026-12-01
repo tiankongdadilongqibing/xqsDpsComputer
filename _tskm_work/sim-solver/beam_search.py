@@ -32,6 +32,9 @@ class BeamSearchResult:
     best_state: BattleState
     top_candidates: List[BattleState]
     tt_pruned: int = 0
+    truncated_at_ct: Optional[int] = None
+    mode: str = "greedy"
+    pin_until_ct: int = 0
 
 
 def evaluate_state(state: BattleState, objective: str) -> float:
@@ -393,6 +396,34 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
                 )
             )
 
+    # 5. Explicit Sister timing choice when any Sister gauge is ready:
+    # Default ATTACK candidates auto-fire ready Sisters pre-turn; also allow holding ready Sister(s)
+    # on up to 2 top ATTACK candidates so Beam Search can save Sister EX/buffs for a bigger burst beat.
+    ready_sisters = [
+        s.slot
+        for s in getattr(state, "sisters", [])
+        if s.gauge_max > 0 and s.gauge_now >= s.gauge_max and s.skills
+    ]
+    if ready_sisters:
+        hold_extras: List[ActionDecision] = []
+        for c in candidates:
+            if c.kind == "ATTACK":
+                c.sister_triggers = list(ready_sisters)
+                if len(hold_extras) < 2 and any(v > 0 for v in c.ex_choices.values()):
+                    hold_extras.append(
+                        ActionDecision(
+                            ct=c.ct,
+                            kind=c.kind,
+                            leader_slot=c.leader_slot,
+                            target_slot=c.target_slot,
+                            ex_choices=dict(c.ex_choices),
+                            note=f"{c.note}[HoldSister]",
+                            sister_triggers=[],
+                            hold_sisters=True,
+                        )
+                    )
+        candidates.extend(hold_extras)
+
     return candidates
 
 
@@ -420,6 +451,46 @@ def _state_signature(s: BattleState) -> tuple:
     )
 
 
+def replay_decisions_detailed(
+    initial_state: BattleState,
+    decisions: List[ActionDecision],
+    recorded_base_cts: Optional[List[int]] = None,
+    base_ct_mode: str = "avg",
+    recorded_return_cts: Optional[List[int]] = None,
+    recorded_enemy_return_cts: Optional[List[int]] = None,
+    horizon_ct: Optional[int] = None,
+    pinned_prefix_count: int = 0,
+) -> BattleState:
+    """Replay a decision sequence once with record_details=True so every SimStepLog carries full WP-5 telemetry."""
+    st = initial_state.clone()
+    if horizon_ct is not None and horizon_ct > 0:
+        st.max_ct = min(st.max_ct, st.ct + horizon_ct)
+    step_until_player_decision(
+        st,
+        base_ct_mode=base_ct_mode,
+        recorded_enemy_return_cts=recorded_enemy_return_cts if pinned_prefix_count > 0 else None,
+    )
+    for idx, dec in enumerate(decisions):
+        if st.done:
+            break
+        use_rec_ret = recorded_return_cts if idx < pinned_prefix_count else None
+        use_enemy_ret = recorded_enemy_return_cts if idx < pinned_prefix_count else None
+        apply_player_decision(
+            st,
+            dec,
+            recorded_base_cts=recorded_base_cts,
+            base_ct_mode=base_ct_mode,
+            recorded_return_cts=use_rec_ret,
+            record_details=True,
+        )
+        step_until_player_decision(
+            st,
+            base_ct_mode=base_ct_mode,
+            recorded_enemy_return_cts=use_enemy_ret,
+        )
+    return st
+
+
 def run_beam_search(
     initial_state: BattleState,
     recorded_base_cts: Optional[List[int]] = None,
@@ -430,6 +501,10 @@ def run_beam_search(
     time_budget_ms: Optional[float] = None,
     horizon_ct: Optional[int] = None,
     seed_decisions: Optional[List[ActionDecision]] = None,
+    pin_until_ct: int = 0,
+    recorded_return_cts: Optional[List[int]] = None,
+    recorded_enemy_return_cts: Optional[List[int]] = None,
+    mode: str = "greedy",
 ) -> BeamSearchResult:
     t0 = time.perf_counter()
     deadline = (t0 + time_budget_ms / 1000.0) if time_budget_ms is not None and time_budget_ms > 0 else None
@@ -437,13 +512,47 @@ def run_beam_search(
     root = initial_state.clone()
     if horizon_ct is not None and horizon_ct > 0:
         root.max_ct = min(root.max_ct, root.ct + horizon_ct)
-    step_until_player_decision(root, base_ct_mode=base_ct_mode)
+
+    # Optional What-If prefix lock (--pin-until-ct N): strictly lock actual decisions up to CT N
+    pinned_count = 0
+    if pin_until_ct > 0 and seed_decisions:
+        step_until_player_decision(
+            root,
+            base_ct_mode=base_ct_mode,
+            recorded_enemy_return_cts=recorded_enemy_return_cts,
+        )
+        for dec in seed_decisions:
+            if root.done:
+                break
+            dec_ct = dec.ct if dec.ct > 0 else root.ct
+            if dec_ct > pin_until_ct or root.ct > pin_until_ct:
+                break
+            apply_player_decision(
+                root,
+                dec,
+                recorded_base_cts=recorded_base_cts,
+                base_ct_mode=base_ct_mode,
+                recorded_return_cts=recorded_return_cts,
+                record_details=False,
+            )
+            step_until_player_decision(
+                root,
+                base_ct_mode=base_ct_mode,
+                recorded_enemy_return_cts=recorded_enemy_return_cts,
+            )
+            pinned_count += 1
+        rem_seed = list(seed_decisions[pinned_count:])
+    else:
+        step_until_player_decision(root, base_ct_mode=base_ct_mode)
+        rem_seed = list(seed_decisions) if seed_decisions else []
 
     beam: List[BattleState] = [root]
     finished: List[BattleState] = []
+    if root.done:
+        finished.append(root)
     # Optional seed trajectory (e.g. actual post-battle decisions): kept in the frontier so Beam Search
     # can branch off ANY turn of the player's actual run to find strictly superior improvements.
-    seed_cursor_state: Optional[BattleState] = root.clone() if seed_decisions else None
+    seed_cursor_state: Optional[BattleState] = root.clone() if (rem_seed and not root.done) else None
     # Track highest-scoring state per distinct first-step tactical fingerprint so Rank 2+ advice
     # always has genuine tactical alternatives even when Rank 1's subtree dominates later depths.
     best_by_first_fp: Dict[tuple, Tuple[float, BattleState]] = {}
@@ -455,16 +564,19 @@ def run_beam_search(
     win_count = 0
 
     def _first_fp(st: BattleState) -> Optional[tuple]:
-        if not st.history:
+        if len(st.history) <= pinned_count:
             return None
-        d0 = st.history[0].decision
+        d0 = st.history[pinned_count].decision
         return (
             d0.kind,
             tuple(sorted((int(k), int(v)) for k, v in (d0.ex_choices or {}).items() if int(v) > 0)),
             int(d0.target_slot),
         )
 
-    for _depth in range(max_decisions):
+    rem_max_decisions = max(0, max_decisions - pinned_count)
+    for _depth in range(rem_max_decisions):
+        if root.done:
+            break
         if deadline is not None and time.perf_counter() >= deadline:
             break
         # On finite-HP stages, once multiple clean WIN trajectories exist, stop expanding
@@ -532,11 +644,11 @@ def run_beam_search(
         if not layer_best and seed_cursor_state is None:
             break
         # Advance optional seed trajectory by 1 step and inject into frontier so Beam Search can branch off it
-        if seed_cursor_state is not None and seed_decisions is not None and _depth < len(seed_decisions):
+        if seed_cursor_state is not None and rem_seed and _depth < len(rem_seed):
             if not seed_cursor_state.done:
                 apply_player_decision(
                     seed_cursor_state,
-                    seed_decisions[_depth],
+                    rem_seed[_depth],
                     recorded_base_cts=recorded_base_cts,
                     base_ct_mode=base_ct_mode,
                     record_details=False,
@@ -610,6 +722,60 @@ def run_beam_search(
     all_candidates = finished + beam
     all_candidates.sort(key=lambda s: evaluate_state(s, objective), reverse=True)
     best = all_candidates[0] if all_candidates else root
+
+    # Safe mode (--mode safe): re-rank top candidates by P10 floor & pass_rate under random baseCT rolls
+    if mode == "safe" and time_budget_ms is None and len(all_candidates) > 1:
+        safe_pool: List[BattleState] = []
+        seen_plans = set()
+        for cand in all_candidates:
+            plan_key = tuple(
+                (h.ct, h.decision.kind, h.decision.leader_slot, tuple(sorted(h.decision.ex_choices.items())))
+                for h in cand.history
+            )
+            if plan_key in seen_plans:
+                continue
+            seen_plans.add(plan_key)
+            safe_pool.append(cand)
+            if len(safe_pool) >= 6:
+                break
+        if len(safe_pool) > 1:
+            best_safe_key = None
+            best_safe_st = best
+            for cand in safe_pool:
+                rob = evaluate_plan_robustness(
+                    initial_state,
+                    [h.decision for h in cand.history],
+                    objective=objective,
+                    trials=12,
+                )
+                key = (
+                    1 if rob["pass_rate_pct"] >= 70.0 else 0,
+                    rob["pass_rate_pct"],
+                    rob["dmg_p10"],
+                    evaluate_state(cand, objective),
+                )
+                if best_safe_key is None or key > best_safe_key:
+                    best_safe_key = key
+                    best_safe_st = cand
+            best = best_safe_st
+
+    truncated_at_ct: Optional[int] = None
+    if best is not None and not best.done and len(best.history) >= max_decisions:
+        truncated_at_ct = int(best.ct)
+
+    # For offline post-battle analysis (no live time_budget_ms), replay winning trajectory once with record_details=True
+    if time_budget_ms is None and best is not None and best.history:
+        best = replay_decisions_detailed(
+            initial_state,
+            [h.decision for h in best.history],
+            recorded_base_cts=recorded_base_cts,
+            base_ct_mode=base_ct_mode,
+            recorded_return_cts=recorded_return_cts,
+            recorded_enemy_return_cts=recorded_enemy_return_cts,
+            horizon_ct=horizon_ct,
+            pinned_prefix_count=pinned_count,
+        )
+
     # Build top_candidates starting with top beam leaves, followed by best distinct first-step alternatives
     top_cands: List[BattleState] = list(all_candidates[:8])
     seen_ids = {id(s) for s in top_cands}
@@ -629,6 +795,9 @@ def run_beam_search(
         best_state=best,
         top_candidates=top_cands[:16],
         tt_pruned=tt_pruned,
+        truncated_at_ct=truncated_at_ct,
+        mode=mode,
+        pin_until_ct=pin_until_ct,
     )
 
 
@@ -636,16 +805,18 @@ def evaluate_plan_robustness(
     initial_state: BattleState,
     decisions: List[ActionDecision],
     objective: str = "total_war",
-    trials: int = 12,
+    trials: int = 20,
     base_seed: int = 42,
 ) -> dict:
     """
     Evaluate how robust a recommended plan is under random baseCT rolls (for teams without 100% fastest-CT lock).
-    Returns pass_rate_pct, fail_rate_pct, dmg_p10/p50/p90, and avg_ct_drift.
+    Returns pass_rate_pct, fail_rate_pct, passed_trials, dmg_p10/p50/p90, avg_ct_drift,
+    highest_risk_ct, and highest_risk_pct.
     """
     if not decisions or trials <= 0:
         return {
             "trials": 0,
+            "passed_trials": 0,
             "all_fastest_locked": all(u.fastest_ct_lock for u in initial_state.allies),
             "pass_rate_pct": 100.0,
             "fail_rate_pct": 0.0,
@@ -653,30 +824,62 @@ def evaluate_plan_robustness(
             "dmg_p50": initial_state.total_player_damage,
             "dmg_p90": initial_state.total_player_damage,
             "avg_ct_drift": 0.0,
+            "highest_risk_ct": None,
+            "highest_risk_pct": 0.0,
         }
 
     all_locked = all(u.fastest_ct_lock or u.min_wt >= u.max_wt for u in initial_state.allies)
     min_w = min((u.min_wt for u in initial_state.allies), default=12)
     max_w = max((u.max_wt for u in initial_state.allies), default=16)
 
+    # Strip recorded_return_cts ONLY for non-deterministic slots (> 5CT floor & not fastest_ct_lock)
+    # so random baseCT rolls test genuine RNG variance without breaking deterministic 5CT floor / 1CT 376 returns.
+    locked_slots = {u.slot for u in initial_state.allies if u.fastest_ct_lock or u.min_wt >= u.max_wt}
+    unpinned_decisions = [
+        ActionDecision(
+            ct=d.ct,
+            kind=d.kind,
+            leader_slot=d.leader_slot,
+            target_slot=d.target_slot,
+            ex_choices=dict(d.ex_choices),
+            note=d.note,
+            ex_skill_ids=dict(d.ex_skill_ids),
+            ex_skill_names=dict(d.ex_skill_names),
+            ex_costs=dict(d.ex_costs),
+            recorded_return_cts={
+                sl: rc for sl, rc in (d.recorded_return_cts or {}).items()
+                if rc <= 5 or sl in locked_slots
+            },
+            logged_actors=list(d.logged_actors),
+            sister_triggers=list(d.sister_triggers),
+            hold_sisters=d.hold_sisters,
+        )
+        for d in decisions
+    ]
+
     dmgs: List[int] = []
     results: List[str] = []
     drifts: List[float] = []
+    ct_drift_hits: Dict[int, int] = {}
 
     for t in range(trials):
         rng = random.Random(base_seed + t * 9973)
         # Generate a deterministic random baseCT stream long enough for the whole plan
-        rand_stream = [rng.randint(min_w, max_w) for _ in range(max(40, len(decisions) * 6))]
+        rand_stream = [rng.randint(min_w, max_w) for _ in range(max(40, len(unpinned_decisions) * 6))]
         st = initial_state.clone()
         step_until_player_decision(st)
         ct_drift_sum = 0
         steps_ran = 0
-        for dec in decisions:
+        first_drift_recorded = False
+        for dec in unpinned_decisions:
             if st.done:
                 break
-            if dec.ct > 0:
+            if dec.ct > 0 and st.ct != dec.ct:
                 ct_drift_sum += abs(st.ct - dec.ct)
-            apply_player_decision(st, dec, recorded_base_cts=rand_stream)
+                if not first_drift_recorded:
+                    ct_drift_hits[dec.ct] = ct_drift_hits.get(dec.ct, 0) + 1
+                    first_drift_recorded = True
+            apply_player_decision(st, dec, recorded_base_cts=rand_stream, record_details=False)
             step_until_player_decision(st)
             steps_ran += 1
         dmgs.append(st.total_player_damage)
@@ -697,8 +900,15 @@ def evaluate_plan_robustness(
         if r != "LOSE" and (d >= dmg_floor or (objective == "fastest_clear" and r == "WIN"))
     )
     pass_rate = round((passed * 100.0) / float(trials), 1)
+    highest_risk_ct: Optional[int] = None
+    highest_risk_pct = 0.0
+    if ct_drift_hits:
+        highest_risk_ct, max_hits = max(ct_drift_hits.items(), key=lambda kv: (kv[1], -kv[0]))
+        highest_risk_pct = round((max_hits * 100.0) / float(trials), 1)
+
     return {
         "trials": trials,
+        "passed_trials": passed,
         "all_fastest_locked": all_locked,
         "pass_rate_pct": pass_rate,
         "fail_rate_pct": round(100.0 - pass_rate, 1),
@@ -706,4 +916,6 @@ def evaluate_plan_robustness(
         "dmg_p50": p50,
         "dmg_p90": _q(90),
         "avg_ct_drift": round(sum(drifts) / max(1, len(drifts)), 2),
+        "highest_risk_ct": highest_risk_ct,
+        "highest_risk_pct": highest_risk_pct,
     }

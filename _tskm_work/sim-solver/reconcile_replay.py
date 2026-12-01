@@ -19,6 +19,14 @@ from typing import Dict, List, Optional, Tuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from beam_search import BeamSearchResult, evaluate_plan_robustness, run_beam_search
+from ct_table import (
+    CtCell,
+    CtRow,
+    build_ct_comparison_bundle,
+    export_ct_table_csv,
+    render_compact_chart,
+    render_ct_table_markdown,
+)
 from ex_audit import audit_ex_allocation
 from engine import (
     ActionDecision,
@@ -351,9 +359,12 @@ def analyze_battle_file(
     jsonl_path: str,
     objective: str = "total_war",
     beam_width: int = 24,
-    max_decisions: int = 45,
+    max_decisions: int = 0,
     base_ct_mode: str = "avg",
     run_search: bool = True,
+    pin_until_ct: int = 0,
+    force_min_ct: bool = False,
+    mode: str = "greedy",
 ) -> dict:
     events = load_jsonl(jsonl_path)
     start = next((e for e in reversed(events) if e.get("type") == "battle_start"), {})
@@ -364,6 +375,9 @@ def analyze_battle_file(
     init_state = build_state_from_roster(roster)
     p_base_cts, p_return_cts, e_return_cts = extract_recorded_ct_streams(events)
     unmodeled = audit_skill_effects(init_state.allies)
+
+    # Adaptive max_decisions when omitted (<= 0): guarantees 30CT 1CT-loop runs are never truncated at 25 steps
+    eff_max_decisions = int(max_decisions) if int(max_decisions or 0) > 0 else max(45, int(init_state.max_ct * 1.6))
 
     actual_decisions = extract_actual_decisions(events)
     # Use recorded return_cts when they match the decision stream for deterministic CT tracking
@@ -377,29 +391,48 @@ def analyze_battle_file(
     )
     calibration = compute_tick_calibration(events, actual_decisions, actual_replay, rec, unmodeled)
 
+    # Optional What-If fastest-CT enchantment simulation (--force-min-ct) for optimal search
+    search_init_state = init_state.clone()
+    search_base_ct_mode = base_ct_mode
+    search_recorded_base_cts: Optional[List[int]] = p_base_cts
+    if force_min_ct:
+        for u in search_init_state.allies:
+            u.fastest_ct_lock = True
+            u.max_wt = u.min_wt
+        search_base_ct_mode = "min"
+        search_recorded_base_cts = None
+
+    truncated_at_ct: Optional[int] = None
     if run_search:
+        use_seed = actual_decisions if (init_state.infinite_hp or pin_until_ct > 0) else None
         beam_res: BeamSearchResult = run_beam_search(
-            init_state,
-            recorded_base_cts=p_base_cts,
+            search_init_state,
+            recorded_base_cts=search_recorded_base_cts,
             objective=objective,
             beam_width=beam_width,
-            max_decisions=max_decisions,
-            base_ct_mode=base_ct_mode,
-            seed_decisions=actual_decisions if init_state.infinite_hp else None,
+            max_decisions=eff_max_decisions,
+            base_ct_mode=search_base_ct_mode,
+            seed_decisions=use_seed,
+            pin_until_ct=pin_until_ct,
+            recorded_return_cts=p_return_cts if (pin_until_ct > 0 and p_return_cts) else None,
+            recorded_enemy_return_cts=e_return_cts if (pin_until_ct > 0 and e_return_cts) else None,
+            mode=mode,
         )
         opt = beam_res.best_state
-        if objective == "total_war" and actual_replay.total_war_score() > opt.total_war_score() and actual_replay.total_player_damage > opt.total_player_damage:
-            opt = actual_replay
-        elif objective == "max_damage" and actual_replay.total_player_damage > opt.total_player_damage:
-            opt = actual_replay
+        truncated_at_ct = beam_res.truncated_at_ct
+        if not force_min_ct and mode != "safe":
+            if objective == "total_war" and actual_replay.total_war_score() > opt.total_war_score() and actual_replay.total_player_damage > opt.total_player_damage:
+                opt = actual_replay
+            elif objective == "max_damage" and actual_replay.total_player_damage > opt.total_player_damage:
+                opt = actual_replay
         explored_nodes = beam_res.explored_nodes
         tt_pruned = beam_res.tt_pruned
         eff_beam_w = beam_res.beam_width
         robustness = evaluate_plan_robustness(
-            init_state,
+            search_init_state,
             [h.decision for h in opt.history],
             objective=objective,
-            trials=12,
+            trials=20,
         )
     else:
         opt = actual_replay
@@ -446,15 +479,40 @@ def analyze_battle_file(
         mistakes = []
     ex_audit = audit_ex_allocation(events)
 
+    # WP-5 Single Table Model: unified dual per-CT 5-character tables + minimal edits + confidence gate
+    ct_bundle = build_ct_comparison_bundle(
+        events=events,
+        initial_state=init_state,
+        actual_decisions=actual_decisions,
+        actual_replay=actual_replay,
+        optimal_state=opt,
+        calibration=calibration,
+        robustness=robustness,
+        recorded_base_cts=p_base_cts,
+        base_ct_mode=base_ct_mode,
+        recorded_return_cts=p_return_cts if p_return_cts else None,
+        recorded_enemy_return_cts=e_return_cts if e_return_cts else None,
+        objective=objective,
+        optimal_truncated_at_ct=truncated_at_ct,
+        pin_until_ct=pin_until_ct,
+        mode=mode,
+        force_min_ct=force_min_ct,
+        run_minimal_edits=run_search,
+    )
+
     return {
         "file": os.path.basename(jsonl_path),
         "battle_ref": start.get("battle_ref", summary.get("battle_ref", "unknown")),
         "stage_name": start.get("stage_name", start.get("quest_name", "")),
         "objective": objective,
+        "mode": mode,
+        "pin_until_ct": pin_until_ct,
+        "force_min_ct": force_min_ct,
         "roster_warnings": roster.warnings,
         "reconcile": rec,
         "calibration": calibration,
         "ex_audit": ex_audit,
+        "ct_tables": ct_bundle.to_dict(),
         "logged_summary": {
             "result": summary.get("result", "UNKNOWN"),
             "total_player_damage": int(summary.get("total_player_damage", 0) or 0),
@@ -485,6 +543,7 @@ def analyze_battle_file(
             "tt_pruned": tt_pruned,
             "beam_width": eff_beam_w,
             "robustness": robustness,
+            "truncated_at_ct": truncated_at_ct,
             "end_ct": opt.ct,
             "remaining_ct": max(0, opt.max_ct - opt.ct),
             "total_damage": opt.total_player_damage,
@@ -503,27 +562,109 @@ def analyze_battle_file(
     }
 
 
+def _rows_from_dicts(row_dicts: List[dict]) -> List[CtRow]:
+    rows: List[CtRow] = []
+    for r in row_dicts or []:
+        cells = [
+            CtCell(
+                slot=int(c.get("slot", i)),
+                unit_name=str(c.get("unit_name", f"S{i+1}")),
+                acted=bool(c.get("acted", False)),
+                is_leader=bool(c.get("is_leader", False)),
+                action_kind=str(c.get("action_kind", "")),
+                skill_name=str(c.get("skill_name", "")),
+                is_awakening_skill=bool(c.get("is_awakening_skill", False)),
+                return_ct=c.get("return_ct"),
+                return_ct_min=c.get("return_ct_min"),
+                return_ct_max=c.get("return_ct_max"),
+                is_ct_locked=bool(c.get("is_ct_locked", False)),
+                idle_ct_pos=c.get("idle_ct_pos"),
+                idle_status=str(c.get("idle_status", "")),
+                stun_ct=int(c.get("stun_ct", 0) or 0),
+                unit_damage=int(c.get("unit_damage", 0) or 0),
+                display=str(c.get("display", "")),
+            )
+            for i, c in enumerate(r.get("cells") or [])
+        ]
+        rows.append(
+            CtRow(
+                step=int(r.get("step", 0)),
+                wave=int(r.get("wave", 1)),
+                ct=int(r.get("ct", 0)),
+                sub_beat=int(r.get("sub_beat", 0)),
+                ct_label=str(r.get("ct_label", r.get("ct", 0))),
+                kind=str(r.get("kind", "ATTACK")),
+                leader_slot=int(r.get("leader_slot", 0)),
+                actor_slots=list(r.get("actor_slots") or []),
+                cells=cells,
+                sisters=list(r.get("sisters") or []),
+                target_slot=int(r.get("target_slot", 0)),
+                target_label=str(r.get("target_label", "—")),
+                ex_before=int(r.get("ex_before", 0)),
+                ex_after=int(r.get("ex_after", 0)),
+                ex_overflow=int(r.get("ex_overflow", 0)),
+                rush_before=int(r.get("rush_before", 0)),
+                rush_after=int(r.get("rush_after", 0)),
+                turn_damage=int(r.get("turn_damage", 0)),
+                stun_broken=bool(r.get("stun_broken", False)),
+                pulled_to_1ct=bool(r.get("pulled_to_1ct", False)),
+                note=str(r.get("note", "")),
+                segments=list(r.get("segments") or []),
+                active_buffs=dict(r.get("active_buffs") or {}),
+                return_cts=dict(r.get("return_cts") or {}),
+            )
+        )
+    return rows
+
+
 def render_markdown_report(report: dict) -> str:
     rec = report["reconcile"]
     cal = report.get("calibration", {})
     act = report["actual_replay"]
     opt = report["optimal_strategy"]
+    ct_tables = report.get("ct_tables") or {}
+    gate = ct_tables.get("confidence_gate") or {}
     unmodeled = cal.get("unmodeled_effects", []) or []
     rob = opt.get("robustness") or {}
+    risk_str = (
+        f", 高风险拍=CT {rob['highest_risk_ct']} ({rob['highest_risk_pct']:.0f}%漂移)"
+        if rob.get("highest_risk_ct") is not None
+        else ""
+    )
     rob_str = (
-        f" | 推荐轴鲁棒性: 稳健率 `{rob['pass_rate_pct']:.1f}%` (翻车率 `{rob['fail_rate_pct']:.1f}%`, "
-        f"P10/P50/P90={rob['dmg_p10']:,}/{rob['dmg_p50']:,}/{rob['dmg_p90']:,}, {rob['trials']}种子)"
+        f" | 推荐轴鲁棒性: 稳健率/预期复现率 `{rob['pass_rate_pct']:.1f}%` ({rob.get('passed_trials', 0)}/{rob['trials']}组不断轴, "
+        f"P10/P50/P90={rob['dmg_p10']:,}/{rob['dmg_p50']:,}/{rob['dmg_p90']:,}{risk_str})"
         if rob.get("trials")
         else ""
     )
+    whatif_tags = []
+    if report.get("mode") == "safe":
+        whatif_tags.append("mode=`safe`(稳健最优)")
+    if int(report.get("pin_until_ct", 0) or 0) > 0:
+        whatif_tags.append(f"pin-until-ct=`{report['pin_until_ct']}`")
+    if report.get("force_min_ct"):
+        whatif_tags.append("force-min-ct=`ON`(全队最速抽签测算)")
+    whatif_str = (" | What-If: " + ", ".join(whatif_tags)) if whatif_tags else ""
+
     lines = [
         f"# 战后最优策略复盘报告 — {report['battle_ref']} ({report['stage_name'] or report['file']})",
         "",
-        f"- **优化目标**: `{report['objective']}` (Beam Width = `{opt['beam_width']}`, 搜索节点 = `{opt['explored_nodes']}`, TT去重剪枝 = `{opt.get('tt_pruned', 0)}`){rob_str}",
+        f"- **优化目标**: `{report['objective']}` (Beam Width = `{opt['beam_width']}`, 搜索节点 = `{opt['explored_nodes']}`, TT去重剪枝 = `{opt.get('tt_pruned', 0)}`){whatif_str}{rob_str}",
         f"- **对账校验**: 段数={rec['total_segments']}, 精确={rec['exact_matches']}, 近似={rec['approx_matches']}, 未解={rec['unexplained']}, C#/Python公式漂移={rec['max_cs_py_drift']*100:.4f}%, HP残差={rec['cs_residual_hp']}",
         f"- **逐 Tick 校准 ({cal.get('tier', 'L1')})**: 总伤相对误差={cal.get('total_dmg_rel_err', 0.0)*100:.2f}%, CT偏差={cal.get('ct_mismatch_count', 0)}, EX偏差={cal.get('ex_mismatch_count', 0)}, 未建模词条={len(unmodeled)}",
         "",
     ]
+
+    # 1. Confidence Gate Banner (WP-5 Suggestion #1)
+    if gate:
+        lvl = gate.get("level", "medium")
+        alert_kind = "TIP" if lvl == "high" else ("IMPORTANT" if lvl == "medium" else "WARNING")
+        lines.extend([
+            f"> [!{alert_kind}]",
+            f"> **{gate.get('badge', '')}**：{gate.get('message', '')}",
+            "",
+        ])
+
     if unmodeled:
         lines.extend([
             "> [!WARNING]",
@@ -552,6 +693,79 @@ def render_markdown_report(report: dict) -> str:
         f"| 总力战估算分 | {act['total_war_score']:,.1f} | {opt['total_war_score']:,.1f} | {opt['score_gain']:+,.1f} |",
         "",
     ])
+
+    # WP-5: First Divergence + Minimal Edits Top-3 + Dual Per-CT 5-Character Tables + Compact Copy-Paste Chart
+    unit_names_list = ct_tables.get("unit_names") or []
+    actual_ct_rows = _rows_from_dicts(ct_tables.get("actual_rows") or [])
+    optimal_ct_rows = _rows_from_dicts(ct_tables.get("optimal_rows") or [])
+    first_div = ct_tables.get("first_divergence")
+    minimal_edits = ct_tables.get("minimal_edits") or []
+
+    if unit_names_list and (actual_ct_rows or optimal_ct_rows):
+        lines.extend(["## 1B. 首个分叉点与「最小改动提分 Top-3」", ""])
+        if first_div:
+            lines.extend([
+                f"- **首个分叉拍**: **CT {first_div['ct']}**（第 #{first_div['step']} 拍）— {first_div['reason']}",
+                f"  - 实战：`{first_div['actual_summary']}`",
+                f"  - 最优：`{first_div['optimal_summary']}`",
+            ])
+        else:
+            lines.append("- **首个分叉拍**: 实战操作轴与最优解逐拍完全一致！")
+        lines.append("")
+
+        if minimal_edits:
+            lines.extend([
+                "### 最小改动提分 Top-3（沿实战轴仅改单步，立即可照抄）",
+                "",
+                "| 排名 | CT | 改动类型 | 单步改动建议 | 预计伤害提升 | 预计总力战分差 |",
+                "| ---: | ---: | :--- | :--- | ---: | ---: |",
+            ])
+            for ed in minimal_edits:
+                lines.append(
+                    f"| #{ed['rank']} | CT {ed['ct']} | `{ed['edit_type']}` | {ed['description']} | {ed['damage_gain']:+,} | {ed['score_gain']:+,.1f} |"
+                )
+            lines.append("")
+
+        hl_ct = first_div["ct"] if first_div else None
+        lines.extend([
+            "## 1C. 表 A：我方 5 角色逐 CT 实战操作表（Actual）",
+            "",
+            f"> 实录段伤合计：**{ct_tables.get('actual_total_damage', 0):,}**（与 `.jsonl` 原始 `damage_segment` 总和误差 `0`）。角标：`[L]` 队长、`⚡` 觉醒特化技、`(→N🔒)` 确定落点、`★破晕`、`⚠+N` EX溢出、`🔗1CT` 拉条衔接。",
+            "",
+            render_ct_table_markdown(actual_ct_rows, unit_names_list, highlight_ct=hl_ct),
+            "",
+        ])
+
+        trunc_ct = ct_tables.get("optimal_truncated_at_ct")
+        trunc_note = f" ⚠️ 触达步数上限，于 CT {trunc_ct} 截断（可增大 `--max-steps`）。" if trunc_ct is not None else ""
+        rob_banner = ""
+        if rob.get("trials"):
+            rob_banner = f" 预期复现率：**{rob['pass_rate_pct']:.1f}% ({rob.get('passed_trials', 0)}/{rob['trials']} 组不断轴)**"
+            if rob.get("highest_risk_ct") is not None:
+                rob_banner += f"，最高风险拍：**CT {rob['highest_risk_ct']} ({rob['highest_risk_pct']:.0f}% 漂移)**"
+            if rob.get("pass_rate_pct", 100.0) < 70.0 and report.get("mode") != "safe":
+                rob_banner += "（复现率 < 70%，可加 `--mode safe` 搜稳健轴）"
+            rob_banner += "。"
+
+        lines.extend([
+            "## 1D. 表 B：我方 5 角色逐 CT 最优建议表（Optimal）",
+            "",
+            f"> 模拟总伤合计：**{ct_tables.get('optimal_total_damage', 0):,}**。{rob_banner}{trunc_note}",
+            "",
+            render_ct_table_markdown(optimal_ct_rows, unit_names_list, highlight_ct=hl_ct),
+            "",
+        ])
+
+        compact_opt = ct_tables.get("compact_optimal_text") or render_compact_chart(optimal_ct_rows)
+        if compact_opt:
+            lines.extend([
+                "## 1E. 最优解极简手抄版（Compact Copy-Paste Chart）",
+                "",
+                "```text",
+                compact_opt,
+                "```",
+                "",
+            ])
 
     mistakes = report.get("mistakes", [])
     if mistakes:
@@ -610,8 +824,11 @@ def main() -> int:
     ap.add_argument("jsonl", help="Path to battle .jsonl file")
     ap.add_argument("--objective", choices=["total_war", "max_damage", "fastest_clear"], default="total_war")
     ap.add_argument("--beam", type=int, default=24)
-    ap.add_argument("--max-steps", type=int, default=45)
+    ap.add_argument("--max-steps", type=int, default=0, help="Max solver steps (0 = adaptive max(45, int(max_ct*1.6)))")
     ap.add_argument("--base-ct", choices=["avg", "min", "max"], default="avg")
+    ap.add_argument("--mode", choices=["greedy", "safe"], default="greedy", help="greedy=max score, safe=robust P10 floor")
+    ap.add_argument("--pin-until-ct", type=int, default=0, help="Lock actual decisions up to CT N, optimize after CT N")
+    ap.add_argument("--force-min-ct", action="store_true", help="What-If: assume all allies roll minCT (100%% fastest-CT lock)")
     ap.add_argument("--out-md", default="", help="Write Markdown report to this path")
     ap.add_argument("--out-json", default="", help="Write JSON report to this path")
     ap.add_argument("--calibrate-only", action="store_true", help="Skip Beam Search and only run per-tick calibration")
@@ -625,6 +842,9 @@ def main() -> int:
         max_decisions=args.max_steps,
         base_ct_mode=args.base_ct,
         run_search=not args.calibrate_only,
+        pin_until_ct=args.pin_until_ct,
+        force_min_ct=args.force_min_ct,
+        mode=args.mode,
     )
 
     if args.out_md:
@@ -638,7 +858,7 @@ def main() -> int:
     cal = report["calibration"]
     act = report["actual_replay"]
     opt = report["optimal_strategy"]
-    print(f"[REPLAY] ref={report['battle_ref']} obj={report['objective']} beam={opt['beam_width']} nodes={opt['explored_nodes']}")
+    print(f"[REPLAY] ref={report['battle_ref']} obj={report['objective']} mode={report.get('mode', 'greedy')} beam={opt['beam_width']} nodes={opt['explored_nodes']}")
     print(f"[RECONCILE] segs={rec['total_segments']} exact={rec['exact_matches']} drift={rec['max_cs_py_drift']*100:.4f}% residual_hp={rec['cs_residual_hp']}")
     print(
         f"[CALIBRATE] tier={cal['tier']} dmg_err={cal['total_dmg_rel_err']*100:.2f}% "

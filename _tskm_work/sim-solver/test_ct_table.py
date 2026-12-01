@@ -1,0 +1,384 @@
+"""Unit tests for WP-5 unified per-CT dual tables, minimal edits, confidence gate, and exports."""
+
+from __future__ import annotations
+
+import csv
+import os
+import sys
+import tempfile
+import unittest
+
+SOLVER_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SOLVER_DIR)
+
+from beam_search import evaluate_plan_robustness, run_beam_search
+from ct_table import (
+    CtCell,
+    CtRow,
+    build_actual_ct_table,
+    build_confidence_gate,
+    build_optimal_ct_table,
+    compute_minimal_edits,
+    export_ct_table_csv,
+    find_first_divergence,
+    render_compact_chart,
+    render_ct_table_markdown,
+)
+from engine import (
+    ActionDecision,
+    BattleState,
+    SimEffect,
+    SimSister,
+    SimSkill,
+    SimUnit,
+    apply_player_decision,
+    step_until_player_decision,
+)
+from html_report import render_html_report
+from reconcile_replay import analyze_battle_file, render_markdown_report
+
+
+def _make_sample_events() -> list[dict]:
+    """Synthetic .jsonl event stream exercising multi-event beat folding, seq dedup, awakening, Sister, and Wave 2."""
+    return [
+        {
+            "type": "battle_start",
+            "battle_ref": "TEST-WP5-001",
+            "stage_name": "WP5测试关卡",
+            "time_limit_ct": 30,
+            "player_init_ex": 400,
+            "wave_count": 2,
+            "allies": [
+                {
+                    "slot": 0,
+                    "is_player": True,
+                    "unit_id": 1001,
+                    "name": "梨緒",
+                    "attr": 3,
+                    "camp": 1,
+                    "role": 2,
+                    "hp": 9000,
+                    "atk": 4000,
+                    "crit": 500,
+                    "min_wt": 11,
+                    "max_wt": 13,
+                    "charge_wt": 12,
+                    "weight": 30,
+                    "ex_rate": 115,
+                    "skills": [
+                        {"id": -1, "sk_type": 1, "name": "常规EX1", "cost_ex": 90, "lv": 10, "effects": []},
+                        {"id": -1, "sk_type": 1, "name": "常规EX2", "cost_ex": 180, "lv": 10, "effects": []},
+                        {"id": 30010, "sk_type": 11, "name": "最速抽签", "cost_ex": -1, "lv": -1, "effects": [{"type": 3005, "v1": 10000}]},
+                        {"id": 10013, "sk_type": 8, "name": "觉醒EX2", "cost_ex": 90, "lv": 10, "effects": []},
+                    ],
+                },
+                {
+                    "slot": 1,
+                    "is_player": True,
+                    "unit_id": 1002,
+                    "name": "悪戯",
+                    "attr": 5,
+                    "camp": 2,
+                    "role": 4,
+                    "hp": 9000,
+                    "atk": 3000,
+                    "crit": 500,
+                    "min_wt": 12,
+                    "max_wt": 16,
+                    "charge_wt": 10,
+                    "weight": 30,
+                    "ex_rate": 200,
+                    "skills": [
+                        {"id": -1, "sk_type": 1, "name": "辅助EX1", "cost_ex": 80, "lv": 10, "effects": []},
+                        {"id": -1, "sk_type": 1, "name": "辅助EX2", "cost_ex": 170, "lv": 10, "effects": []},
+                        {"id": 10023, "sk_type": 8, "name": "觉醒辅助EX2", "cost_ex": 170, "lv": 10, "effects": []},
+                    ],
+                },
+                {"slot": 2, "is_player": True, "unit_id": 1003, "name": "魔王", "attr": 5, "camp": 3, "role": 1, "hp": 10000, "atk": 5500, "crit": 1500, "min_wt": 16, "max_wt": 20, "charge_wt": 9, "weight": 30, "ex_rate": 150, "skills": []},
+                {"slot": 3, "is_player": True, "unit_id": 1004, "name": "神光", "attr": 4, "camp": 2, "role": 1, "hp": 10000, "atk": 5600, "crit": 1500, "min_wt": 16, "max_wt": 20, "charge_wt": 9, "weight": 30, "ex_rate": 150, "skills": []},
+                {"slot": 4, "is_player": True, "unit_id": 1005, "name": "極光", "attr": 4, "camp": 2, "role": 1, "hp": 10000, "atk": 5700, "crit": 1500, "min_wt": 16, "max_wt": 20, "charge_wt": 9, "weight": 30, "ex_rate": 150, "skills": []},
+            ],
+            "sisters": [{"slot": 0, "unit_id": 9001, "name": "ヴィーナス"}],
+        },
+        # Pre-beat snapshot at CT 2: S0 & S1 arrived; S2 at 1CT, S3 stunned(3), S4 charging(2CT)
+        {
+            "type": "tick_snapshot",
+            "ct": 2,
+            "wave": 1,
+            "ally_ex": 400,
+            "rush": 0,
+            "units": [
+                {"slot": 0, "is_player": True, "ct_pos": 0, "arrive": True, "min_wt": 11, "max_wt": 13, "buffs": []},
+                {"slot": 1, "is_player": True, "ct_pos": 0, "arrive": True, "min_wt": 12, "max_wt": 16, "buffs": []},
+                {"slot": 2, "is_player": True, "ct_pos": 1, "arrive": False, "min_wt": 16, "max_wt": 20, "buffs": []},
+                {"slot": 3, "is_player": True, "ct_pos": 4, "stun": True, "stun_ct": 3, "min_wt": 16, "max_wt": 20, "buffs": []},
+                {"slot": 4, "is_player": True, "ct_pos": 2, "charged": True, "min_wt": 16, "max_wt": 20, "buffs": []},
+                {"slot": 0, "is_player": False, "lane": 0, "unit_id": 3001, "ct_pos": 10, "stun": False},
+            ],
+        },
+        # Pre-turn Sister + Attack + 2x Ex2 (one base with misleading is_specific=True, one genuine awakening sk_type=8)
+        {"type": "action_commit", "seq": 1, "ct": 2, "wave": 1, "is_player": True, "command": "Sister", "leader_slot": 0, "actor_name": "ヴィーナス"},
+        {"type": "action_commit", "seq": 2, "ct": 2, "wave": 1, "is_player": True, "command": "Attack", "leader_slot": 0, "target_slot": 0, "actors": [0, 1], "player_ex_before": 400, "rush_before": 0},
+        {"type": "ex_delta", "ct": 2, "wave": 1, "is_player": True, "before": 400, "delta": 35, "after": 400, "overflow": 35},
+        {"type": "damage_segment", "ct": 2, "wave": 1, "attacker_is_player": True, "attacker_slot": 0, "attacker": "梨緒", "target_slot": 0, "hit_kind": "Normal", "damage": 10000, "rush": 1, "target_stunned": False, "brackets": {"A": 1}},
+        # Base EX2 with is_specific=True in log (must NOT be mislabeled awakening!)
+        {"type": "action_commit", "seq": 3, "ct": 2, "wave": 1, "is_player": True, "command": "Ex2", "leader_slot": 0, "target_slot": 0, "skill_id": -1, "is_specific": True, "actor_name": "梨緒:常规EX2", "actors": [0]},
+        {"type": "damage_segment", "ct": 2, "wave": 1, "attacker_is_player": True, "attacker_slot": 0, "attacker": "梨緒", "target_slot": 0, "hit_kind": "Skill", "damage": 50000, "rush": 5, "target_stunned": True, "brackets": {"A": 2}},
+        # Awakening EX2 for S1 with duplicate seq appending return_ct in slot order [6, 9]
+        {"type": "action_commit", "seq": 4, "ct": 2, "wave": 1, "is_player": True, "command": "Ex2", "leader_slot": 1, "target_slot": 0, "skill_id": 10023, "is_specific": True, "actor_name": "悪戯:觉醒辅助EX2", "actors": [1], "return_ct": []},
+        {"type": "action_commit", "seq": 4, "ct": 2, "wave": 1, "is_player": True, "command": "Ex2", "leader_slot": 1, "target_slot": 0, "skill_id": 10023, "is_specific": True, "actor_name": "悪戯:觉醒辅助EX2", "actors": [1], "return_ct": [6]},
+        {"type": "action_commit", "seq": 4, "ct": 2, "wave": 1, "is_player": True, "command": "Ex2", "leader_slot": 1, "target_slot": 0, "skill_id": 10023, "is_specific": True, "actor_name": "悪戯:觉醒辅助EX2", "actors": [1], "return_ct": [6, 9]},
+        {"type": "ex_delta", "ct": 2, "wave": 1, "is_player": True, "before": 400, "delta": -256, "after": 144, "overflow": 0},
+        {"type": "damage_segment", "ct": 2, "wave": 1, "attacker_is_player": True, "attacker_slot": 0, "attacker": "梨緒", "target_slot": 0, "hit_kind": "Unison", "damage": 25000, "rush": 6, "target_stunned": True, "brackets": {"A": 1}},
+        # Second beat on the exact same CT 2 (e.g. pulled/chained) to test sub-beat numbering 2.1 / 2.2
+        {"type": "action_commit", "seq": 5, "ct": 2, "wave": 1, "is_player": True, "command": "Charge", "leader_slot": 2, "target_slot": 0, "actors": [2], "return_ct": [9], "player_ex_before": 144, "rush_before": 6},
+        # Wave 2 beat at CT 5
+        {"type": "action_commit", "seq": 6, "ct": 5, "wave": 2, "is_player": True, "command": "Attack", "leader_slot": 2, "target_slot": 0, "actors": [2], "return_ct": [5], "player_ex_before": 220, "rush_before": 6},
+        {"type": "damage_segment", "ct": 5, "wave": 2, "attacker_is_player": True, "attacker_slot": 2, "attacker": "魔王", "target_slot": 0, "hit_kind": "Normal", "damage": 15000, "rush": 7, "target_stunned": False, "brackets": {"A": 1}},
+    ]
+
+
+def _make_mini_battle_state() -> BattleState:
+    """Small deterministic 3-unit BattleState for minimal edits, pin-until-ct, force-min-ct, and safe mode tests."""
+    ex1_pull = SimSkill(
+        skill_id=101,
+        name="PullEX1",
+        cost_ex=100,
+        effects=[
+            SimEffect(effect_type=100, v1=12000, target=2),
+            SimEffect(effect_type=705, v1=4, target=3),
+        ],
+    )
+    ex2_nuke = SimSkill(
+        skill_id=102,
+        name="NukeEX2",
+        cost_ex=200,
+        effects=[
+            SimEffect(effect_type=300, v1=5000, time=15, target=3),
+            SimEffect(effect_type=100, v1=45000, target=2),
+        ],
+    )
+    u0 = SimUnit(
+        slot=0, is_player=True, unit_id=1, name="水辅助", attr=2, camp=1, role=4,
+        base_atk=2500, crit_rate=100.0, min_wt=10, max_wt=14, charge_wt=10, weight=30, ex_rate=180,
+        ct_pos=0, skills=[ex1_pull, ex2_nuke],
+    )
+    u1 = SimUnit(
+        slot=1, is_player=True, unit_id=2, name="火主C", attr=1, camp=1, role=1,
+        base_atk=7000, crit_rate=100.0, min_wt=12, max_wt=16, charge_wt=9, weight=30, ex_rate=150,
+        ct_pos=0, skills=[ex1_pull, ex2_nuke],
+    )
+    u2 = SimUnit(
+        slot=2, is_player=True, unit_id=3, name="雷副C", attr=3, camp=1, role=1,
+        base_atk=4500, crit_rate=100.0, min_wt=11, max_wt=15, charge_wt=9, weight=30, ex_rate=160,
+        ct_pos=3, skills=[ex1_pull, ex2_nuke],
+    )
+    # Water boss: Fire (attr=1) is resisted (-), Thunder (attr=3) is advantage (1.5x)!
+    # Wait: let's make boss attr=4 (Light) and u1 attr=5 (Dark) for 1.5x advantage when u1 is leader!
+    e0 = SimUnit(
+        slot=0, is_player=False, unit_id=900, name="Boss", attr=4, camp=3, role=0,
+        base_atk=1500, crit_rate=10.0, min_wt=15, max_wt=15, charge_wt=10, weight=100, ex_rate=50,
+        is_boss=True, ct_pos=15,
+    )
+    u1.attr = 5  # Dark -> 1.5x vs Light Boss!
+    sis = SimSister(
+        slot=0, unit_id=800, name="光修女", gauge_now=200, gauge_max=200,
+        skills=[SimSkill(skill_id=801, name="圣杯", cost_ex=0, effects=[SimEffect(effect_type=713, v1=100, target=1), SimEffect(effect_type=300, v1=8000, time=5, target=3)])],
+    )
+    return BattleState(
+        ct=0, max_ct=12, wave=1,
+        enemy_hp=50_000_000, enemy_max_hp=50_000_000, infinite_hp=True,
+        player_ex=300, allies=[u0, u1, u2], enemies=[e0], sisters=[sis],
+    )
+
+
+class CtTableTests(unittest.TestCase):
+    def test_actual_beat_folding_zero_damage_drift_and_sub_beats(self):
+        events = _make_sample_events()
+        unit_names, rows = build_actual_ct_table(events)
+
+        self.assertEqual(unit_names, ["梨緒", "悪戯", "魔王", "神光", "極光"])
+        self.assertEqual(len(rows), 3)
+
+        # Zero damage drift against raw player damage_segments
+        raw_total = sum(e["damage"] for e in events if e.get("type") == "damage_segment" and e.get("attacker_is_player", True))
+        table_total = sum(r.turn_damage for r in rows)
+        self.assertEqual(table_total, raw_total)
+        self.assertEqual(table_total, 100000)
+
+        # Sub-beat numbering on CT 2 (2.1 and 2.2) + Wave 2 at CT 5
+        self.assertEqual(rows[0].ct_label, "2.1")
+        self.assertEqual(rows[1].ct_label, "2.2")
+        self.assertEqual(rows[2].ct_label, "5")
+        self.assertEqual(rows[2].wave, 2)
+
+        r0 = rows[0]
+        self.assertEqual(r0.sisters, ["ヴィーナス"])
+        self.assertEqual(r0.ex_before, 400)
+        self.assertEqual(r0.ex_after, 144)
+        self.assertEqual(r0.ex_overflow, 35)
+        self.assertEqual(r0.rush_before, 0)
+        self.assertEqual(r0.rush_after, 6)
+        self.assertTrue(r0.stun_broken)
+
+        # S0: leader, base EX2 (NOT awakening despite is_specific=True!), locked via 3005
+        c0 = r0.cells[0]
+        self.assertTrue(c0.acted and c0.is_leader)
+        self.assertEqual(c0.action_kind, "EX2")
+        self.assertFalse(c0.is_awakening_skill)
+        self.assertEqual(c0.return_ct, 6)
+        self.assertTrue(c0.is_ct_locked)
+        self.assertIn("[L] EX2", c0.display)
+        self.assertIn("🔒", c0.display)
+
+        # S1: genuine sk_type==8 awakening EX2 -> has lightning bolt, random range (12..16)
+        c1 = r0.cells[1]
+        self.assertTrue(c1.acted and not c1.is_leader)
+        self.assertTrue(c1.is_awakening_skill)
+        self.assertEqual(c1.return_ct, 9)
+        self.assertFalse(c1.is_ct_locked)
+        self.assertIn("EX2⚡", c1.display)
+        self.assertIn("~", c1.display)
+
+        # Idle cells S2/S3/S4 populated from tick_snapshot
+        self.assertEqual(r0.cells[2].display, "在 1CT")
+        self.assertEqual(r0.cells[3].display, "眩晕(3)")
+        self.assertEqual(r0.cells[4].display, "蓄力(2CT)")
+
+        # Markdown & compact chart include Wave 2 separator
+        md = render_ct_table_markdown(rows, unit_names, highlight_ct=2)
+        self.assertIn("=== Wave 2 ===", md)
+        self.assertIn("★破晕", md)
+        self.assertIn("⚠+35", md)
+        compact = render_compact_chart(rows)
+        self.assertIn("=== Wave 2 ===", compact)
+        self.assertIn("Sister: ヴィーナス", compact)
+
+    def test_confidence_gate_and_first_divergence(self):
+        g_hi = build_confidence_gate({"total_dmg_rel_err": 0.004, "ct_mismatch_count": 0, "unmodeled_effects": []})
+        self.assertEqual(g_hi.level, "high")
+        g_mid = build_confidence_gate({"total_dmg_rel_err": 0.032, "ct_mismatch_count": 0, "unmodeled_effects": []})
+        self.assertEqual(g_mid.level, "medium")
+        g_lo = build_confidence_gate({"total_dmg_rel_err": 0.08, "ct_mismatch_count": 0, "unmodeled_effects": []})
+        self.assertEqual(g_lo.level, "low")
+        g_unm = build_confidence_gate({"total_dmg_rel_err": 0.001, "ct_mismatch_count": 0, "unmodeled_effects": [{"effect_type": 999}]})
+        self.assertEqual(g_unm.level, "low")
+
+        # First divergence detection
+        def _mk_row(ct: int, ldr: int, ex0: str) -> CtRow:
+            return CtRow(
+                step=1, wave=1, ct=ct, sub_beat=0, ct_label=str(ct), kind="ATTACK",
+                leader_slot=ldr, actor_slots=[0, 1],
+                cells=[
+                    CtCell(slot=0, unit_name="A", acted=True, is_leader=(ldr == 0), action_kind=ex0),
+                    CtCell(slot=1, unit_name="B", acted=True, is_leader=(ldr == 1), action_kind="EX2"),
+                ],
+                sisters=[], target_slot=0, target_label="T1",
+                ex_before=300, ex_after=100, ex_overflow=0, rush_before=0, rush_after=5, turn_damage=1000,
+            )
+
+        div = find_first_divergence([_mk_row(2, 0, "EX1")], [_mk_row(2, 1, "EX2")])
+        self.assertIsNotNone(div)
+        self.assertEqual(div.ct, 2)
+        self.assertIn("改由 B 做队长", div.reason)
+        self.assertIn("改放 EX2", div.reason)
+
+    def test_minimal_edits_pin_until_ct_force_min_ct_and_safe_mode(self):
+        init = _make_mini_battle_state()
+        # Suboptimal actual decision: S0 leads with Normal+Normal (wastes S1 Dark advantage & EX2 nuke!)
+        actual_decs = [
+            ActionDecision(ct=0, kind="ATTACK", leader_slot=0, target_slot=0, ex_choices={0: 0, 1: 0}),
+            ActionDecision(ct=3, kind="ATTACK", leader_slot=2, target_slot=0, ex_choices={2: 0}),
+        ]
+        act_replay = init.clone()
+        step_until_player_decision(act_replay)
+        for d in actual_decs:
+            if act_replay.done:
+                break
+            apply_player_decision(act_replay, d, record_details=True)
+            step_until_player_decision(act_replay)
+
+        edits = compute_minimal_edits(
+            initial_state=init,
+            actual_decisions=actual_decs,
+            actual_replay=act_replay,
+            objective="total_war",
+            top_k=3,
+        )
+        self.assertGreaterEqual(len(edits), 1)
+        self.assertGreater(edits[0].damage_gain, 0)
+
+        # Pin until CT 0: first decision must match actual_decs[0] exactly
+        res_pin = run_beam_search(
+            init,
+            objective="total_war",
+            beam_width=8,
+            max_decisions=10,
+            seed_decisions=actual_decs,
+            pin_until_ct=0,
+        )
+        # With pin_until_ct=1, step 0 (ct=0) is locked to actual_decs[0] (leader=0, Normal+Normal)
+        res_pin1 = run_beam_search(
+            init,
+            objective="total_war",
+            beam_width=8,
+            max_decisions=10,
+            seed_decisions=actual_decs,
+            pin_until_ct=1,
+        )
+        self.assertGreaterEqual(len(res_pin1.best_state.history), 1)
+        self.assertEqual(res_pin1.best_state.history[0].decision.leader_slot, 0)
+        self.assertEqual(res_pin1.best_state.history[0].decision.ex_choices, {0: 0, 1: 0})
+        # Optimal table from detailed replay includes Sister and 3 unit cells
+        unames, opt_rows = build_optimal_ct_table(res_pin.best_state)
+        self.assertEqual(len(unames), 3)
+        self.assertGreaterEqual(len(opt_rows), 1)
+        self.assertIn("光修女", opt_rows[0].sisters)
+
+        # Safe mode & robustness highest_risk_ct
+        res_safe = run_beam_search(init, objective="total_war", beam_width=8, max_decisions=8, mode="safe")
+        rob = evaluate_plan_robustness(init, [h.decision for h in res_safe.best_state.history], trials=10)
+        self.assertEqual(rob["trials"], 10)
+        self.assertIn("passed_trials", rob)
+        self.assertIn("highest_risk_ct", rob)
+
+    def test_golden_fixture_full_pipeline_csv_and_html_offline(self):
+        golden = os.path.normpath(os.path.join(SOLVER_DIR, "..", "tests", "fixtures", "golden_multiwave_strict.jsonl"))
+        self.assertTrue(os.path.exists(golden), f"missing golden fixture: {golden}")
+        report = analyze_battle_file(golden, objective="total_war", beam_width=8, force_min_ct=True)
+        ct_tables = report["ct_tables"]
+        self.assertEqual(ct_tables["confidence_gate"]["level"], "high")
+        self.assertTrue(ct_tables["force_min_ct"])
+        # All acted cells in optimal table under force_min_ct must be locked
+        for r in ct_tables["optimal_rows"]:
+            for c in r["cells"]:
+                if c["acted"] and c["return_ct"]:
+                    self.assertTrue(c["is_ct_locked"])
+
+        md = render_markdown_report(report)
+        self.assertIn("表 A：我方 5 角色逐 CT 实战操作表", md)
+        self.assertIn("表 B：我方 5 角色逐 CT 最优建议表", md)
+        self.assertIn("极简手抄版", md)
+
+        html_out = render_html_report(report)
+        self.assertNotIn("http://", html_out)
+        self.assertNotIn("https://", html_out)
+        self.assertIn("btn-layout-side", html_out)
+        self.assertIn("chk-expand-empty", html_out)
+        self.assertIn("btn-copy-compact", html_out)
+
+        # Verify UTF-8 with BOM CSV export
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = os.path.join(td, "test_actual.csv")
+            from reconcile_replay import _rows_from_dicts
+            export_ct_table_csv(_rows_from_dicts(ct_tables["actual_rows"]), ct_tables["unit_names"], csv_path)
+            with open(csv_path, "rb") as bf:
+                self.assertTrue(bf.read(3) == b"\xef\xbb\xbf")
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as tf:
+                parsed = list(csv.reader(tf))
+            self.assertGreaterEqual(len(parsed), 2)
+            self.assertEqual(parsed[0][0], "Wave")
+
+
+if __name__ == "__main__":
+    unittest.main()

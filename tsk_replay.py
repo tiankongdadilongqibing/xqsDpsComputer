@@ -22,8 +22,9 @@ LOGS_DIR = os.path.join(ROOT, "BepInEx", "plugins", "TskAnalyzer", "logs")
 REPORTS_DIR = os.path.join(ROOT, "BepInEx", "plugins", "TskAnalyzer", "reports")
 
 sys.path.insert(0, SOLVER_DIR)
+from ct_table import export_ct_table_csv  # noqa: E402
 from html_report import render_html_report  # noqa: E402
-from reconcile_replay import analyze_battle_file, render_markdown_report  # noqa: E402
+from reconcile_replay import _rows_from_dicts, analyze_battle_file, render_markdown_report  # noqa: E402
 
 
 def list_battle_logs() -> list[str]:
@@ -45,11 +46,14 @@ def main() -> int:
     ap.add_argument("--list", action="store_true", help="List recorded battles")
     ap.add_argument("--latest", action="store_true", help="Analyze the most recent battle log")
     ap.add_argument("--objective", choices=["total_war", "max_damage", "fastest_clear"], default="total_war")
-    ap.add_argument("--format", choices=["md", "json", "html", "all"], default="all", help="Output report format(s)")
+    ap.add_argument("--format", choices=["md", "json", "html", "csv", "all"], default="all", help="Output report format(s)")
     ap.add_argument("--out-dir", default="", help="Override output directory for reports")
     ap.add_argument("--beam", type=int, default=24)
-    ap.add_argument("--max-steps", type=int, default=45)
+    ap.add_argument("--max-steps", type=int, default=0, help="Max solver steps (0 = adaptive max(45, int(max_ct*1.6)))")
     ap.add_argument("--base-ct", choices=["avg", "min", "max"], default="avg")
+    ap.add_argument("--mode", choices=["greedy", "safe"], default="greedy", help="greedy=max score, safe=robust P10 floor")
+    ap.add_argument("--pin-until-ct", type=int, default=0, help="Lock actual decisions up to CT N, optimize after CT N")
+    ap.add_argument("--force-min-ct", action="store_true", help="What-If: assume all allies roll minCT (100%% fastest-CT lock)")
     args = ap.parse_args()
 
     if args.list:
@@ -85,25 +89,44 @@ def main() -> int:
         beam_width=args.beam,
         max_decisions=args.max_steps,
         base_ct_mode=args.base_ct,
+        pin_until_ct=args.pin_until_ct,
+        force_min_ct=args.force_min_ct,
+        mode=args.mode,
     )
 
     stem = os.path.splitext(os.path.basename(path))[0]
+    suffix = args.objective
+    if args.mode == "safe":
+        suffix += "_safe"
+    if args.pin_until_ct > 0:
+        suffix += f"_pin{args.pin_until_ct}"
+    if args.force_min_ct:
+        suffix += "_minct"
     written: list[str] = []
     if args.format in ("md", "all"):
-        md_path = os.path.join(out_dir, f"{stem}_{args.objective}.md")
+        md_path = os.path.join(out_dir, f"{stem}_{suffix}.md")
         with open(md_path, "w", encoding="utf-8") as fh:
             fh.write(render_markdown_report(report))
         written.append(md_path)
     if args.format in ("json", "all"):
-        json_path = os.path.join(out_dir, f"{stem}_{args.objective}.json")
+        json_path = os.path.join(out_dir, f"{stem}_{suffix}.json")
         with open(json_path, "w", encoding="utf-8") as fh:
             json.dump(report, fh, ensure_ascii=False, indent=2)
         written.append(json_path)
     if args.format in ("html", "all"):
-        html_path = os.path.join(out_dir, f"{stem}_{args.objective}.html")
+        html_path = os.path.join(out_dir, f"{stem}_{suffix}.html")
         with open(html_path, "w", encoding="utf-8") as fh:
             fh.write(render_html_report(report))
         written.append(html_path)
+    if args.format in ("csv", "all"):
+        ct_tables = report.get("ct_tables") or {}
+        u_names = ct_tables.get("unit_names") or []
+        if u_names:
+            act_csv = os.path.join(out_dir, f"{stem}_{suffix}_actual_ct.csv")
+            opt_csv = os.path.join(out_dir, f"{stem}_{suffix}_optimal_ct.csv")
+            export_ct_table_csv(_rows_from_dicts(ct_tables.get("actual_rows") or []), u_names, act_csv)
+            export_ct_table_csv(_rows_from_dicts(ct_tables.get("optimal_rows") or []), u_names, opt_csv)
+            written.extend([act_csv, opt_csv])
 
     rec = report["reconcile"]
     cal = report.get("calibration", {})

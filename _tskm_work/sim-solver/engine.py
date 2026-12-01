@@ -648,6 +648,7 @@ class ActionDecision:
     recorded_return_cts: Dict[int, int] = field(default_factory=dict)
     logged_actors: List[int] = field(default_factory=list)
     sister_triggers: List[int] = field(default_factory=list)
+    hold_sisters: bool = False
 
 
 @dataclass(slots=True)
@@ -677,6 +678,16 @@ class SimStepLog:
     return_cts: Dict[int, int] = field(default_factory=dict)
     active_buffs_summary: Dict[int, List[Tuple[int, float, int]]] = field(default_factory=dict)
     segments: List[SimSegmentDetail] = field(default_factory=list)
+    # Detailed telemetry populated when record_details=True (WP-5 dual CT tables)
+    rush_before: int = 0
+    sister_names: List[str] = field(default_factory=list)
+    unit_states_before: Dict[int, dict] = field(default_factory=dict)
+    unit_states_after: Dict[int, dict] = field(default_factory=dict)
+    ex_skills_used: Dict[int, dict] = field(default_factory=dict)
+    return_ct_info: Dict[int, dict] = field(default_factory=dict)
+    stun_broken: bool = False
+    target_stunned: bool = False
+    pulled_to_1ct: bool = False
 
 
 @dataclass(slots=True)
@@ -1388,6 +1399,27 @@ def _execute_ex_skill(
     return total_dmg, ex_overflow
 
 
+def _snapshot_unit_states(allies: List[SimUnit]) -> Dict[int, dict]:
+    snap: Dict[int, dict] = {}
+    for u in allies:
+        snap[u.slot] = {
+            "slot": u.slot,
+            "name": u.name,
+            "ct_pos": int(u.ct_pos),
+            "dead": bool(u.dead),
+            "is_stun": bool(u.is_stun),
+            "stun_wt": int(u.stun_wt),
+            "is_charge": bool(u.is_charge),
+            "is_waiting_unison": bool(u.is_waiting_unison),
+            "is_awakening": bool(u.is_awakening),
+            "fastest_ct_lock": bool(u.fastest_ct_lock),
+            "min_wt": int(u.min_wt),
+            "max_wt": int(u.max_wt),
+            "ct_red_pct": round(float(u.ct_reduction_pct()), 2),
+        }
+    return snap
+
+
 def apply_player_decision(
     state: BattleState,
     decision: ActionDecision,
@@ -1409,9 +1441,16 @@ def apply_player_decision(
 
     target = next((e for e in enemies if e.slot == decision.target_slot), enemies[0])
     ex_before = state.player_ex
+    step_rush_before = state.player_rush
     step_ex_overflow = 0
     turn_dmg = 0
     segs: Optional[List[SimSegmentDetail]] = [] if record_details else None
+    unit_states_before = _snapshot_unit_states(state.allies) if record_details else {}
+    enemy_stun_before = {e.slot: e.is_stun for e in enemies} if record_details else {}
+    target_stunned_before = bool(target.is_stun)
+    sister_names_fired: List[str] = []
+    ex_skills_used: Dict[int, dict] = {}
+    return_ct_info: Dict[int, dict] = {}
     buffs_snapshot = (
         {
             u.slot: [(b.skill_type, b.value, b.rem_ct) for b in u.buffs]
@@ -1469,6 +1508,10 @@ def apply_player_decision(
                 ex_overflow=0,
                 actor_slots=[u.slot for u in arrived],
                 active_buffs_summary=buffs_snapshot,
+                rush_before=step_rush_before,
+                unit_states_before=unit_states_before,
+                unit_states_after=_snapshot_unit_states(state.allies) if record_details else {},
+                target_stunned=target_stunned_before,
             )
         )
         return state
@@ -1481,6 +1524,8 @@ def apply_player_decision(
             u.is_charge = True
             u.ct_pos = retreat
             ret_map[u.slot] = retreat
+            if record_details:
+                return_ct_info[u.slot] = {"ct": retreat, "min_ct": retreat, "max_ct": retreat, "locked": True}
             step_ex_overflow += _add_player_ex(
                 state,
                 compute_ex_gain(u.ex_rate, u.ex_rate_buff_sum(), EX_DIVISORS.get("charge", 1.5)),
@@ -1499,6 +1544,11 @@ def apply_player_decision(
                 actor_slots=[u.slot for u in arrived],
                 return_cts=ret_map,
                 active_buffs_summary=buffs_snapshot,
+                rush_before=step_rush_before,
+                unit_states_before=unit_states_before,
+                unit_states_after=_snapshot_unit_states(state.allies) if record_details else {},
+                return_ct_info=return_ct_info,
+                target_stunned=target_stunned_before,
             )
         )
         return state
@@ -1511,29 +1561,42 @@ def apply_player_decision(
     ex2_casts_in_turn = 0
     just_reset_spec = set()
 
-    # Pre-turn recorded Sister activations (when replaying exact log)
+    # Pre-turn Sister activations (recorded replay OR explicit Beam Search sister_triggers)
     sis_fired_in_turn = 0
     if decision.sister_triggers and state.sisters:
-        # Advance sister gauges proportionally; prefer distinct sisters when multiple triggers occur in one turn
-        for sis in state.sisters:
-            sis.gauge_now += 35 * len(ordered)
+        if decision.logged_actors:
+            # Recorded replay: advance sister gauges proportionally before matching logged triggers
+            for sis in state.sisters:
+                sis.gauge_now += 35 * len(ordered)
         used_this_turn = set()
         for s_slot in decision.sister_triggers:
             sis = None
-            if (
-                0 <= s_slot < len(state.sisters)
-                and s_slot not in used_this_turn
-                and state.sisters[s_slot].gauge_now >= 40
-            ):
-                sis = state.sisters[s_slot]
+            if decision.logged_actors:
+                if (
+                    0 <= s_slot < len(state.sisters)
+                    and s_slot not in used_this_turn
+                    and state.sisters[s_slot].gauge_now >= 40
+                ):
+                    sis = state.sisters[s_slot]
+                else:
+                    avail = [s for s in state.sisters if s.slot not in used_this_turn] or state.sisters
+                    sis = max(avail, key=lambda s: (s.gauge_now, -s.uses, -s.slot))
             else:
-                avail = [s for s in state.sisters if s.slot not in used_this_turn] or state.sisters
-                sis = max(avail, key=lambda s: (s.gauge_now, -s.uses, -s.slot))
+                # Forward sim / Beam Search: only fire if explicitly requested sister is actually ready
+                if (
+                    0 <= s_slot < len(state.sisters)
+                    and s_slot not in used_this_turn
+                    and state.sisters[s_slot].gauge_max > 0
+                    and state.sisters[s_slot].gauge_now >= state.sisters[s_slot].gauge_max
+                ):
+                    sis = state.sisters[s_slot]
             if sis is not None and sis.skills:
                 used_this_turn.add(sis.slot)
                 sis.gauge_now = max(0, sis.gauge_now - max(1, sis.gauge_max))
                 sis.uses += 1
                 sis_fired_in_turn += 1
+                if record_details:
+                    sister_names_fired.append(sis.name or f"Sister{sis.slot + 1}")
                 sis_sk = SimSkill(
                     skill_id=sis.skills[0].skill_id,
                     name=sis.skills[0].name,
@@ -1546,13 +1609,15 @@ def apply_player_decision(
     elif state.sisters and decision.logged_actors:
         for sis in state.sisters:
             sis.gauge_now += 35 * len(ordered)
-    elif state.sisters and ordered:
+    elif state.sisters and ordered and not decision.hold_sisters:
         # Beam Search / forward sim: fire any already-ready Sister BEFORE EX skills (matches real game timing!)
         for sis in state.sisters:
             if sis.gauge_max > 0 and sis.gauge_now >= sis.gauge_max and sis.skills:
                 sis.gauge_now -= sis.gauge_max
                 sis.uses += 1
                 sis_fired_in_turn += 1
+                if record_details:
+                    sister_names_fired.append(sis.name or f"Sister{sis.slot + 1}")
                 sis_sk = SimSkill(
                     skill_id=sis.skills[0].skill_id,
                     name=sis.skills[0].name,
@@ -1657,6 +1722,13 @@ def apply_player_decision(
                     ex_casts_in_turn += 1
                     if ex_choice == 2:
                         ex2_casts_in_turn += 1
+                    if record_details:
+                        ex_skills_used[actor.slot] = {
+                            "ex_index": int(ex_choice),
+                            "skill_id": int(chosen_skill.skill_id),
+                            "skill_name": str(chosen_skill.name or ""),
+                            "is_awakening_skill": bool(is_spec_cast),
+                        }
                     # After firing a Specific/OverWrite skill, exit awakening form and reset spec gauge
                     if is_spec_cast:
                         actor.is_awakening = False
@@ -1665,14 +1737,23 @@ def apply_player_decision(
 
         actor.is_charge = False
 
-    # 2b. Generic Sister gauge accumulation & active skill trigger (only when not replaying explicit sister_triggers)
-    if state.sisters and ordered and not decision.sister_triggers and not decision.logged_actors:
+    # 2b. Generic Sister gauge accumulation & active skill trigger (only when not replaying logged_actors)
+    if state.sisters and ordered and not decision.logged_actors:
         gauge_gain = 35 * len(ordered)
         for sis in state.sisters:
             sis.gauge_now += gauge_gain
-            if sis.gauge_max > 0 and sis.gauge_now >= sis.gauge_max and sis.skills:
+            if (
+                not decision.hold_sisters
+                and not decision.sister_triggers
+                and sis.gauge_max > 0
+                and sis.gauge_now >= sis.gauge_max
+                and sis.skills
+            ):
                 sis.gauge_now -= sis.gauge_max
                 sis.uses += 1
+                sis_fired_in_turn += 1
+                if record_details:
+                    sister_names_fired.append(sis.name or f"Sister{sis.slot + 1}")
                 sis_sk = SimSkill(
                     skill_id=sis.skills[0].skill_id,
                     name=sis.skills[0].name,
@@ -1744,6 +1825,7 @@ def apply_player_decision(
     ret_map = {}
     for actor in ordered:
         fix_ct = actor.consume_return_ct_fix()
+        ct_red_now = actor.ct_reduction_pct()
         if actor.slot in decision.recorded_return_cts:
             actor.ct_pos = clamp_ct(decision.recorded_return_cts[actor.slot])
             if recorded_return_cts and state.return_ct_cursor < len(recorded_return_cts):
@@ -1759,8 +1841,23 @@ def apply_player_decision(
             actor.ct_pos = clamp_ct(fix_ct)
         else:
             base_ct, state.rng_cursor = sample_base_ct(actor, recorded_base_cts, state.rng_cursor, base_ct_mode)
-            actor.ct_pos = compute_return_ct(base_ct, actor.ct_reduction_pct())
+            actor.ct_pos = compute_return_ct(base_ct, ct_red_now)
         ret_map[actor.slot] = actor.ct_pos
+        if record_details:
+            if fix_ct is not None:
+                min_ret = actor.ct_pos
+                max_ret = actor.ct_pos
+                locked = True
+            else:
+                min_ret = compute_return_ct(actor.min_wt, ct_red_now)
+                max_ret = compute_return_ct(actor.max_wt, ct_red_now)
+                locked = bool(actor.fastest_ct_lock or (min_ret == max_ret))
+            return_ct_info[actor.slot] = {
+                "ct": int(actor.ct_pos),
+                "min_ct": int(min_ret),
+                "max_ct": int(max_ret),
+                "locked": locked,
+            }
 
     # 5. Generic spec_gauge accumulation & post-return awakening entry triggers (sk_type == 8, lv == 1)
     acted_slots = {u.slot for u in ordered}
@@ -1788,6 +1885,23 @@ def apply_player_decision(
     if turn_dmg > state.max_turn_damage:
         state.max_turn_damage = turn_dmg
 
+    stun_broken = False
+    pulled_to_1ct = False
+    unit_states_after: Dict[int, dict] = {}
+    if record_details:
+        stun_broken = any(e.is_stun and not enemy_stun_before.get(e.slot, False) for e in state.enemies)
+        for u in state.allies:
+            if u.dead or u.is_stun:
+                continue
+            prev_pos = unit_states_before.get(u.slot, {}).get("ct_pos", 99)
+            if u.slot not in acted_slots and prev_pos > 1 and u.ct_pos <= 1:
+                pulled_to_1ct = True
+                break
+            if u.slot in acted_slots and u.ct_pos <= 1:
+                pulled_to_1ct = True
+                break
+        unit_states_after = _snapshot_unit_states(state.allies)
+
     if not state.infinite_hp and state.enemy_hp <= 0:
         _try_advance_wave(state)
 
@@ -1806,6 +1920,15 @@ def apply_player_decision(
             return_cts=ret_map,
             active_buffs_summary=buffs_snapshot,
             segments=segs if segs is not None else [],
+            rush_before=step_rush_before,
+            sister_names=sister_names_fired,
+            unit_states_before=unit_states_before,
+            unit_states_after=unit_states_after,
+            ex_skills_used=ex_skills_used,
+            return_ct_info=return_ct_info,
+            stun_broken=stun_broken,
+            target_stunned=bool(target_stunned_before or target.is_stun),
+            pulled_to_1ct=pulled_to_1ct,
         )
     )
     return state
