@@ -268,9 +268,9 @@ public static class DamageFormulaPolicy
             reason = $"damage={damage}<0";
             return false;
         }
-        if (rawRate < 0)
+        if (rawRate < -1000)
         {
-            reason = $"rawRate={rawRate}<0";
+            reason = $"rawRate={rawRate}<-1000";
             return false;
         }
         if (ct < 0 || ct > 999)

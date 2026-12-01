@@ -623,6 +623,15 @@ def main() -> int:
         f"max_seg_err={cal['max_seg_rel_err']*100:.2f}% ct_mismatch={cal['ct_mismatch_count']} "
         f"ex_mismatch={cal['ex_mismatch_count']} unmodeled={len(cal['unmodeled_effects'])}"
     )
+    if cal["unmodeled_effects"]:
+        print(f"[UNMODELED] count={len(cal['unmodeled_effects'])} (add to skill_interpreter.py or skills/overrides.json)")
+        for u in cal["unmodeled_effects"]:
+            u_name = str(u.get("unit", "")).encode("ascii", "backslashreplace").decode("ascii")
+            s_name = str(u.get("skill", "")).encode("ascii", "backslashreplace").decode("ascii")
+            print(
+                f"  - effect_type={u.get('effect_type', 0)} v1={u.get('v1', 0)} target={u.get('target', 0)} "
+                f"skill_id={u.get('skill_id', 0)} unit={u_name} skill={s_name}"
+            )
     print(f"[ACTUAL ] result={act['result']} ct={act['end_ct']} dmg={act['total_damage']} max_turn={act['max_turn_damage']} ok={act['overkill']} tw_score={act['total_war_score']}")
     print(f"[OPTIMAL] result={opt['result']} ct={opt['end_ct']} dmg={opt['total_damage']} max_turn={opt['max_turn_damage']} ok={opt['overkill']} tw_score={opt['total_war_score']} gain={opt['score_gain']:+.2f}")
     print(f"[DIFFS  ] count={len(report['divergences'])} mistakes={len(report.get('mistakes', []))}")

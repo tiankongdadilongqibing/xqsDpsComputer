@@ -44,12 +44,14 @@ from mechanics import (
 )
 from roster_loader import LoadedRoster, LoadedUnit, LoadedWave, load_roster_from_events
 from skill_interpreter import (
+    ATK_DOWN_TYPES,
     ATK_UP_TYPES,
     ATTACK_EFFECT_TYPES,
     BARRIER_TYPES,
     CRIT_DMG_TYPES,
     CRIT_RATE_TYPES,
     CT_RED_TYPES,
+    DAMAGE_CUT_TYPES,
     DMG_TAKEN_DOWN_TYPES,
     DMG_TAKEN_UP_TYPES,
     EX_GAUGE_UP_TYPES,
@@ -67,6 +69,7 @@ from skill_interpreter import (
     WARP_TYPES,
     WEIGHT_UP_TYPES,
     audit_skill_effects,
+    compute_damage_cut_pct,
     compute_dynamic_effect_pct,
     effect_value_scaled,
     load_skill_overrides,
@@ -95,6 +98,7 @@ class StaticPassiveStats:
     ex_rate_pct: float = 0.0
     has_over_rush: bool = False
     named_debuffs: Tuple[Tuple[int, float], ...] = ()
+    damage_cuts: Tuple[Tuple[int, float, int, int], ...] = ()
 
 
 _EMPTY_STATIC_PASSIVES = StaticPassiveStats()
@@ -119,7 +123,10 @@ for _et in EX_RATE_BUFF_TYPES:
     _ADDITIVE_BUFF_CANON[_et] = 339
 
 
-def build_static_passives(raw_buffs: List[Tuple[int, float, int]]) -> Tuple[StaticPassiveStats, List[SimBuff]]:
+def build_static_passives(
+    raw_buffs: List[Tuple[int, float, int]],
+    damage_cuts: Optional[List[Tuple[int, float, int, int]]] = None,
+) -> Tuple[StaticPassiveStats, List[SimBuff]]:
     """Split initial buffs into immutable StaticPassiveStats (rem_ct >= 999) and compact timed SimBuff list."""
     atk = 0.0
     crit_r = 0.0
@@ -131,6 +138,7 @@ def build_static_passives(raw_buffs: List[Tuple[int, float, int]]) -> Tuple[Stat
     ex_r = 0.0
     over_rush = False
     named: Dict[int, float] = {}
+    cuts_list: List[Tuple[int, float, int, int]] = list(damage_cuts) if damage_cuts else []
     timed: List[SimBuff] = []
     timed_agg: Dict[Tuple[int, int], SimBuff] = {}
 
@@ -138,6 +146,8 @@ def build_static_passives(raw_buffs: List[Tuple[int, float, int]]) -> Tuple[Stat
         if brem <= 0 or brem >= 999:
             if bt in ATK_UP_TYPES:
                 atk += bv
+            elif bt in ATK_DOWN_TYPES:
+                atk -= bv
             elif bt in CRIT_RATE_TYPES:
                 crit_r += bv
             elif bt in CRIT_DMG_TYPES:
@@ -160,6 +170,9 @@ def build_static_passives(raw_buffs: List[Tuple[int, float, int]]) -> Tuple[Stat
                 eff = bv if bv > 0 else NAMED_DEBUFF_DEFAULTS[bt]
                 if bt not in named or eff > named[bt]:
                     named[bt] = eff
+            elif bt in DAMAGE_CUT_TYPES and bv > 0:
+                if not any(c[0] == bt for c in cuts_list):
+                    cuts_list.append((bt, bv, 0, 0))
         else:
             canon = _ADDITIVE_BUFF_CANON.get(bt)
             if canon is not None:
@@ -177,7 +190,7 @@ def build_static_passives(raw_buffs: List[Tuple[int, float, int]]) -> Tuple[Stat
     if (
         atk == 0.0 and crit_r == 0.0 and crit_d == 0.0 and ct_red == 0.0
         and weight == 0.0 and dt_up == 0.0 and dt_dn == 0.0 and ex_r == 0.0
-        and not over_rush and not named
+        and not over_rush and not named and not cuts_list
     ):
         return _EMPTY_STATIC_PASSIVES, timed
 
@@ -193,6 +206,7 @@ def build_static_passives(raw_buffs: List[Tuple[int, float, int]]) -> Tuple[Stat
             ex_rate_pct=ex_r,
             has_over_rush=over_rush,
             named_debuffs=tuple(sorted(named.items())),
+            damage_cuts=tuple(cuts_list),
         ),
         timed,
     )
@@ -365,6 +379,8 @@ class SimUnit:
                 ex_r += b.value
             elif st == 402:
                 ct_red -= b.value
+            elif st == 400:
+                atk -= b.value
             elif st == 30043:
                 over_rush = True
             elif st in ATK_UP_TYPES:
@@ -451,6 +467,27 @@ class SimUnit:
         if self._stats_dirty:
             self._recompute_stat_cache()
         return self._c_ex_rate
+
+    def damage_cut_pct(
+        self,
+        attacker_attr: int = 0,
+        attacker_camp: int = 0,
+        rush_before: int = 0,
+        is_unison: bool = False,
+        is_critical: bool = False,
+    ) -> float:
+        cuts = self.static_passives.damage_cuts
+        if not cuts:
+            return 0.0
+        return compute_damage_cut_pct(
+            cuts,
+            attacker_attr=attacker_attr,
+            attacker_camp=attacker_camp,
+            rush_before=rush_before,
+            is_unison=is_unison,
+            is_critical=is_critical,
+            target_stunned=self.is_stun,
+        )
 
     def battle_atk(self) -> int:
         if self._stats_dirty:
@@ -1080,6 +1117,7 @@ def _execute_ex_skill(
                 compat = attribute_compatibility(actor.attr, en.attr, True)
                 is_crit = actor.crit_rate_total() >= 50.0
                 for _ in range(hits):
+                    rush_before = state.player_rush
                     state.player_rush += 1
                     state.max_rush = max(state.max_rush, state.player_rush)
                     b = build_brackets(
@@ -1096,6 +1134,7 @@ def _execute_ex_skill(
                         rush_count=state.player_rush,
                         rush_cap=state.over_rush_cap(),
                         event_boost_pct=state.boost_pct,
+                        damage_cut_pct=en.damage_cut_pct(actor.attr, actor.camp, rush_before, False, is_crit),
                     )
                     dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
                     total_dmg += dmg
@@ -1263,6 +1302,7 @@ def apply_player_decision(
     for actor in ordered:
         # 1. Normal attack first
         compat = attribute_compatibility(actor.attr, target.attr, True)
+        rush_before = state.player_rush
         state.player_rush += 1
         state.max_rush = max(state.max_rush, state.player_rush)
         is_crit = actor.crit_rate_total() >= 50.0
@@ -1280,6 +1320,7 @@ def apply_player_decision(
             rush_count=state.player_rush,
             rush_cap=state.over_rush_cap(),
             event_boost_pct=state.boost_pct,
+            damage_cut_pct=target.damage_cut_pct(actor.attr, actor.camp, rush_before, False, is_crit),
         )
         norm_dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
         turn_dmg += norm_dmg
@@ -1371,6 +1412,7 @@ def apply_player_decision(
         per_e_atk = (party_atk * unison_party_mod(uni_count)) / max(1, len(alive_e))
         for en in alive_e:
             compat = attribute_compatibility(leader.attr, en.attr, True)
+            rush_before = state.player_rush
             state.player_rush += 1
             state.max_rush = max(state.max_rush, state.player_rush)
             # Unison Attack CANNOT crit
@@ -1387,6 +1429,7 @@ def apply_player_decision(
                 rush_count=state.player_rush,
                 rush_cap=state.over_rush_cap(),
                 event_boost_pct=state.boost_pct,
+                damage_cut_pct=en.damage_cut_pct(leader.attr, leader.camp, rush_before, True, False),
             )
             uni_dmg = compute_damage(per_e_atk, b, EXPECTED_ROLL)
             turn_dmg += uni_dmg
@@ -1539,7 +1582,10 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
         else:
             spec_skills.append(ss)
 
-    static_p, timed_b = build_static_passives(getattr(lu, "initial_buffs", []))
+    static_p, timed_b = build_static_passives(
+        getattr(lu, "initial_buffs", []),
+        getattr(lu, "damage_cuts", None),
+    )
     return SimUnit(
         slot=lu.slot,
         is_player=lu.is_player,

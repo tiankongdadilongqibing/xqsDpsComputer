@@ -78,11 +78,12 @@ internal static class DamageHooks
             postfixName: nameof(OnAfterRumbleDamagePostfix));
     }
 
-    private static PreDamageSnapshot CaptureBefore(TSKBattleNote defender, TSKBattleNote attacker, bool isUnison = false)
+    private static PreDamageSnapshot CaptureBefore(TSKBattleNote defender, TSKBattleNote attacker, bool isUnison = false, bool isCritical = false)
     {
         var snap = new PreDamageSnapshot();
         try
         {
+            System.Collections.Generic.List<BuffSnapshot> defBuffs = null;
             if (GameRef.IsAlive(defender))
             {
                 snap.TargetStunnedBefore = defender.isStun;
@@ -92,15 +93,26 @@ internal static class DamageHooks
                     snap.TargetTeamHpBefore = defTeam.HP;
                     snap.TargetBarrierBefore = defTeam.BarrierHP;
                 }
-                var defBuffs = GameStateReader.ReadBuffs(defender);
+                defBuffs = GameStateReader.ReadBuffs(defender);
                 var (_, _, _, _, dmgTakenPct, namedPct, _, _, _) = BuffCatalogPolicy.SummarizeUnitBuffs(defBuffs);
                 snap.TargetDmgTakenPct = dmgTakenPct;
                 snap.TargetNamedDebuffPct = namedPct;
             }
 
+            int atkAttr = 0;
+            int atkCamp = 0;
             if (GameRef.IsAlive(attacker))
             {
                 try { snap.AttackerBattleAtk = attacker.GetAttack(false); } catch { }
+                try
+                {
+                    if (attacker.UnitData != null)
+                    {
+                        atkAttr = attacker.UnitData.AttrType;
+                        atkCamp = attacker.UnitData.Camp;
+                    }
+                }
+                catch { }
                 var atkTeam = attacker.Team;
                 if (GameRef.IsAlive(atkTeam))
                 {
@@ -169,6 +181,18 @@ internal static class DamageHooks
                     }
                     catch { }
                 }
+            }
+
+            if (defBuffs != null && defBuffs.Count > 0)
+            {
+                snap.TargetDamageCutPct = BuffCatalogPolicy.SummarizeDamageCutPercent(
+                    defBuffs,
+                    attackerAttrType: atkAttr,
+                    attackerCamp: atkCamp,
+                    rushBefore: snap.RushBefore,
+                    isUnison: isUnison,
+                    isCritical: isCritical,
+                    targetIsStunned: snap.TargetStunnedBefore);
             }
 
             try
@@ -300,9 +324,9 @@ internal static class DamageHooks
     }
 
     // SetDamageValue(long value, AbilityCompatibility compatibility, long rate, bool isCritical, TSKBattleNote attacker, bool isNormalAttack)
-    private static void OnBeforeNormalDamagePrefix(TSKBattleNote __instance, TSKBattleNote __4)
+    private static void OnBeforeNormalDamagePrefix(TSKBattleNote __instance, bool __3, TSKBattleNote __4)
     {
-        try { AttackSnapshotBuffer.Push(CaptureBefore(__instance, __4)); }
+        try { AttackSnapshotBuffer.Push(CaptureBefore(__instance, __4, isUnison: false, isCritical: __3)); }
         catch (Exception ex) { Output.RuntimeLog.Warn("NormalDmgPre", ex.Message); }
     }
 
@@ -318,9 +342,9 @@ internal static class DamageHooks
     }
 
     // SetSkillDamageValue(long value, int stunValue, long rate, TSKBattleNote attacker, bool isMulti, bool immediate, AbilityCompatibility compatibility, bool isCritical, int count, bool ignoreBarrier)
-    private static void OnBeforeSkillDamagePrefix(TSKBattleNote __instance, TSKBattleNote __3)
+    private static void OnBeforeSkillDamagePrefix(TSKBattleNote __instance, TSKBattleNote __3, bool __7)
     {
-        try { AttackSnapshotBuffer.Push(CaptureBefore(__instance, __3)); }
+        try { AttackSnapshotBuffer.Push(CaptureBefore(__instance, __3, isUnison: false, isCritical: __7)); }
         catch (Exception ex) { Output.RuntimeLog.Warn("SkillDmgPre", ex.Message); }
     }
 

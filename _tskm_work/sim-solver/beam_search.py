@@ -288,10 +288,23 @@ def run_beam_search(
 
     beam: List[BattleState] = [root]
     finished: List[BattleState] = []
+    # Track highest-scoring state per distinct first-step tactical fingerprint so Rank 2+ advice
+    # always has genuine tactical alternatives even when Rank 1's subtree dominates later depths.
+    best_by_first_fp: Dict[tuple, Tuple[float, BattleState]] = {}
     explored = 1
     tt_pruned = 0
     # Cross-depth transposition table: sig -> best heuristic score seen so far (best-score wins!)
     global_tt: Dict[tuple, float] = {}
+
+    def _first_fp(st: BattleState) -> Optional[tuple]:
+        if not st.history:
+            return None
+        d0 = st.history[0].decision
+        return (
+            d0.kind,
+            tuple(sorted((int(k), int(v)) for k, v in (d0.ex_choices or {}).items() if int(v) > 0)),
+            int(d0.target_slot),
+        )
 
     for _depth in range(max_decisions):
         if deadline is not None and time.perf_counter() >= deadline:
@@ -318,11 +331,16 @@ def run_beam_search(
                 apply_player_decision(child, dec, recorded_base_cts=recorded_base_cts, base_ct_mode=base_ct_mode)
                 step_until_player_decision(child, base_ct_mode=base_ct_mode)
                 explored += 1
+                score = evaluate_state(child, objective)
+                fp0 = _first_fp(child)
+                if fp0 is not None:
+                    prev_fp = best_by_first_fp.get(fp0)
+                    if prev_fp is None or score > prev_fp[0]:
+                        best_by_first_fp[fp0] = (score, child)
                 if child.done:
                     finished.append(child)
                 else:
                     sig = _state_signature(child)
-                    score = evaluate_state(child, objective)
                     prev_global = global_tt.get(sig)
                     if prev_global is not None and score <= prev_global:
                         tt_pruned += 1
@@ -342,6 +360,16 @@ def run_beam_search(
     all_candidates = finished + beam
     all_candidates.sort(key=lambda s: evaluate_state(s, objective), reverse=True)
     best = all_candidates[0] if all_candidates else root
+    # Build top_candidates starting with top beam leaves, followed by best distinct first-step alternatives
+    top_cands: List[BattleState] = list(all_candidates[:8])
+    seen_ids = {id(s) for s in top_cands}
+    alt_ranked = sorted(best_by_first_fp.values(), key=lambda pair: pair[0], reverse=True)
+    for _sc, alt_st in alt_ranked:
+        if len(top_cands) >= 16:
+            break
+        if id(alt_st) not in seen_ids:
+            seen_ids.add(id(alt_st))
+            top_cands.append(alt_st)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return BeamSearchResult(
         objective=objective,
@@ -349,7 +377,7 @@ def run_beam_search(
         explored_nodes=explored,
         elapsed_ms=round(elapsed_ms, 2),
         best_state=best,
-        top_candidates=all_candidates[:16],
+        top_candidates=top_cands[:16],
         tt_pruned=tt_pruned,
     )
 

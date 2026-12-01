@@ -154,6 +154,28 @@ class RosterLoaderAndSkillInterpreterTests(unittest.TestCase):
         by_attr = resolve_ally_targets(47, allies[0], allies, target_val=4)
         self.assertEqual([u.slot for u in by_attr], [0, 1])
 
+    def test_damage_cut_915_x_925_multiplicative_and_rush_decay(self):
+        from skill_interpreter import compute_damage_cut_pct
+        from mechanics import build_brackets
+
+        cuts = (
+            (915, 60.0, 4, 2),   # 60% Cut vs non-Light (attr != 4)
+            (925, 70.0, 100, -1),  # 70% Cut decaying 1% per Rush
+        )
+        # Non-Light at Rush 0: (1-0.60)*(1-0.70) = 0.12 -> 88% combined cut
+        c_dark_r0 = compute_damage_cut_pct(cuts, attacker_attr=5, rush_before=0)
+        self.assertAlmostEqual(c_dark_r0, 88.0, places=5)
+        b0 = build_brackets(damage_cut_pct=c_dark_r0)
+        self.assertAlmostEqual(b0.I, 0.12, places=5)
+
+        # Light at Rush 0: 915 excluded -> only 70% cut (I = 0.30)
+        c_light_r0 = compute_damage_cut_pct(cuts, attacker_attr=4, rush_before=0)
+        self.assertAlmostEqual(c_light_r0, 70.0, places=5)
+
+        # Non-Light at Rush 34: 60% x (70-34=36%) -> I = 0.40 * 0.64 = 0.256 -> 74.4% cut
+        c_dark_r34 = compute_damage_cut_pct(cuts, attacker_attr=5, rush_before=34)
+        self.assertAlmostEqual(c_dark_r34, 74.4, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

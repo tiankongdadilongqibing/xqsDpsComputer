@@ -161,6 +161,13 @@ MUTATIONS = [
         "int eff = (int)Math.Round(sumAtk * mod);",
         "dmg.unison_effective_atk_divides_by_alive_enemies_and_party_mod",
     ),
+    (
+        "damage_cut_multiplicative",
+        os.path.join("Policy", "BuffCatalogPolicy.cs"),
+        "mult *= (1.0 - cutPct / 100.0);",
+        "mult -= (cutPct / 100.0);",
+        "buff.damage_cut_915_x_925_multiplicative_and_rush_decay",
+    ),
 ]
 
 

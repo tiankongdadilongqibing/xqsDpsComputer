@@ -71,6 +71,7 @@ class LoadedUnit:
     passive_adv_dmg_pct: float = 0.0
     passive_stun_dmg_pct: float = 0.0
     sub_races: List[int] = field(default_factory=list)
+    damage_cuts: List[Tuple[int, float, int, int]] = field(default_factory=list)
     initial_buffs: List[Tuple[int, float, int]] = field(default_factory=list)
     active_skills: List[LoadedSkill] = field(default_factory=list)
     passive_skills: List[LoadedSkill] = field(default_factory=list)
@@ -119,12 +120,14 @@ class LoadedRoster:
     warnings: List[str] = field(default_factory=list)
 
 
-def _parse_skills(raw_skills: list) -> Tuple[List[LoadedSkill], List[LoadedSkill], bool, float, float]:
+def _parse_skills(raw_skills: list) -> Tuple[List[LoadedSkill], List[LoadedSkill], bool, float, float, List[Tuple[int, float, int, int]]]:
     active: List[LoadedSkill] = []
     passive: List[LoadedSkill] = []
     fastest_lock = False
     adv_dmg_pct = 0.0
     stun_dmg_pct = 0.0
+    damage_cuts: List[Tuple[int, float, int, int]] = []
+    _cut_types = {909, 913, 915, 919, 922, 923, 925, 926, 927, 928, 929, 933, 935, 940}
 
     for sk in raw_skills or []:
         cost_ex = int(sk.get("cost_ex", sk.get("cost_ex_gauge", 100)))
@@ -167,10 +170,12 @@ def _parse_skills(raw_skills: list) -> Tuple[List[LoadedSkill], List[LoadedSkill
                     adv_dmg_pct += ef.v1 / 100.0
                 elif ef.effect_type in (3004, 30013):
                     stun_dmg_pct += ef.v1 / 100.0
+                elif ef.effect_type in _cut_types and ef.v1 > 0:
+                    damage_cuts.append((ef.effect_type, ef.v1 / 100.0, ef.v2, ef.v3))
         else:
             active.append(ls)
 
-    return active, passive, fastest_lock, adv_dmg_pct, stun_dmg_pct
+    return active, passive, fastest_lock, adv_dmg_pct, stun_dmg_pct, damage_cuts
 
 
 def _parse_api_sync_payloads(events: List[dict], warnings: List[str]) -> Dict[str, dict]:
@@ -246,7 +251,7 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
                     api_unit_meta[uid] = item
 
     def _build_unit(raw: dict, is_player: bool) -> LoadedUnit:
-        active, passive, fast_lock, adv_pct, stun_pct = _parse_skills(raw.get("skills", []))
+        active, passive, fast_lock, adv_pct, stun_pct, dmg_cuts = _parse_skills(raw.get("skills", []))
         min_wt = int(raw.get("min_wt", 12) or 12)
         max_wt = int(raw.get("max_wt", max(min_wt, 15)) or max(min_wt, 15))
         init_min = int(raw.get("init_min_wt", min_wt) or min_wt)
@@ -282,6 +287,7 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
             fastest_ct_lock=fast_lock,
             passive_adv_dmg_pct=adv_pct,
             passive_stun_dmg_pct=stun_pct,
+            damage_cuts=dmg_cuts,
             active_skills=active,
             passive_skills=passive,
         )
@@ -292,7 +298,7 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
 
     # Parse sisters, distinguishing Stage-2 base ATK% (3000/3001-style passive) vs Stage-4 battle ATK% (300/320/340)
     for idx, raw_s in enumerate(start.get("sisters", [])):
-        active_s, passive_s, _, _, _ = _parse_skills(raw_s.get("skills", []))
+        active_s, passive_s, _, _, _, _ = _parse_skills(raw_s.get("skills", []))
         stage2_pct = 0.0
         stage4_pct = 0.0
         for psk in passive_s:
@@ -442,6 +448,10 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
                     adv_from_tick += val_pct
                 elif btype in (3004, 30013):
                     stun_from_tick += val_pct
+                elif btype in (909, 913, 915, 919, 922, 923, 925, 926, 927, 928, 929, 933, 935, 940):
+                    # Preserve rich (v2, v3) passive cuts parsed from battle_start; only append if absent
+                    if val_pct > 0 and not any(c[0] == btype for c in tgt.damage_cuts):
+                        tgt.damage_cuts.append((btype, val_pct, 0, 0))
                 elif val_pct != 0.0 or btype == 30043:
                     tgt.initial_buffs.append((btype, val_pct, rem_ct))
             if adv_from_tick > tgt.passive_adv_dmg_pct:

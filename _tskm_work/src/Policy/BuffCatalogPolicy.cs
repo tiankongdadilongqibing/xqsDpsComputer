@@ -30,8 +30,9 @@ public static class BuffCatalogPolicy
     {
         return skillType switch
         {
-            // ATK buffs
+            // ATK buffs & debuffs
             300 => ("ATK+", CatAtk),
+            400 => ("ATK-", CatAtk),
             320 => ("属性ATK+", CatAtk),
             325 => ("非属性ATK+", CatAtk),
             336 => ("HP比ATK+", CatAtk),
@@ -166,10 +167,14 @@ public static class BuffCatalogPolicy
             919 => ("连携Cut", CatDmgCut),
             922 => ("多段Cut", CatDmgCut),
             923 => ("种属Cut", CatDmgCut),
+            925 => ("RUSH减伤Cut", CatDmgCut),
             926 => ("RUSH Cut", CatDmgCut),
             927 => ("非暴Cut", CatDmgCut),
+            928 => ("多段CutB", CatDmgCut),
             929 => ("低RUSH Cut", CatDmgCut),
             933 => ("眩晕Cut", CatDmgCut),
+            935 => ("连携数Cut", CatDmgCut),
+            940 => ("连携属Cut", CatDmgCut),
 
             // EX gauge economy (plain integer values, e.g. 60 = +60 EX上昇)
             339 => ("EX上升+", CatExRate),
@@ -188,6 +193,7 @@ public static class BuffCatalogPolicy
             // Barrier & status
             308 => ("次数护盾", CatBarrier),
             318 => ("HP护盾", CatBarrier),
+            346 => ("防晕盾", CatBarrier),
             354 => ("固定HP护盾", CatBarrier),
             395 => ("反击护盾", CatBarrier),
             305 => ("光环/阈值盾", CatBarrier),
@@ -204,12 +210,21 @@ public static class BuffCatalogPolicy
             507 => ("灼烧", CatStatus),
             508 => ("冻伤", CatStatus),
             377 => ("副种族", CatOther),
+            701 => ("增益解除", CatOther),
+            715 => ("晕槽吸EX", CatOther),
+            717 => ("形态切换", CatOther),
+            720 => ("形态切换B", CatOther),
+            745 => ("非属吸EX", CatOther),
             900 => ("被动EX+", CatOther),
             918 => ("被动加属", CatOther),
+            932 => ("强制移动无效", CatOther),
             2012 => ("连携EX+", CatOther),
             3005 => ("最速CT抽签", CatOther),
             3006 => ("普攻RUSH+", CatRush),
+            5000 => ("元素星纹", CatOther),
             30008 => ("普攻追击RUSH", CatRush),
+            30011 => ("追加属性", CatOther),
+            30051 => ("再临", CatOther),
 
             _ => ($"Eff#{skillType}", CatOther),
         };
@@ -365,7 +380,8 @@ public static class BuffCatalogPolicy
             switch (cat)
             {
                 case CatAtk:
-                    atk += pct;
+                    if (b.SkillType == 400) atk -= pct;
+                    else atk += pct;
                     break;
                 case CatCritRate:
                     crt += pct;
@@ -395,5 +411,100 @@ public static class BuffCatalogPolicy
             }
         }
         return (atk, crt, crtDmg, ctRed, dmgTaken, namedDebuff, advDmg, stunDmg, overRush);
+    }
+
+    /// <summary>
+    /// Compute effective combined Damage Cut percentage = (1 - Π(1 - cut_i / 100)) * 100 for a defender's
+    /// active CatDmgCut buffs against an incoming hit. Verified on live B-261129-185607-0014.jsonl:
+    ///   - 915 (PassiveDamageCutType): v1=cut(0.01%), v2=attrType, v3=mode (2=non-attr / exclude v2, 1=match v2)
+    ///   - 925 (PassiveDamageDownRush): v1=base cut(0.01%), v2=per-rush decay(0.01%) -> max(0, v1 - v2 * rushBefore)
+    ///   - Distinct Cut buffs multiply independently: e.g. 60% (915) x 70% (925) => I = 0.40 * 0.30 = 0.12 (88% cut).
+    /// </summary>
+    public static double SummarizeDamageCutPercent(
+        IReadOnlyList<BuffSnapshot> defenderBuffs,
+        int attackerAttrType = 0,
+        int attackerCamp = 0,
+        int rushBefore = 0,
+        bool isUnison = false,
+        bool isCritical = false,
+        bool targetIsStunned = false)
+    {
+        if (defenderBuffs == null || defenderBuffs.Count == 0) return 0.0;
+        double mult = 1.0;
+        int effRush = rushBefore > 0 ? rushBefore : 0;
+
+        for (int i = 0; i < defenderBuffs.Count; i++)
+        {
+            var b = defenderBuffs[i];
+            var (_, cat) = DescribeSkillType(b.SkillType);
+            if (cat != CatDmgCut) continue;
+
+            int rawEff = EffectiveRawValue(b);
+            double cutPct = 0.0;
+
+            switch (b.SkillType)
+            {
+                case 915: // PassiveDamageCutType: v2=attr, v3=2 (exclude v2) or 1 (match v2)
+                    if (b.Value2 > 0 && attackerAttrType > 0)
+                    {
+                        if (b.Value3 == 2 && attackerAttrType == b.Value2) continue;
+                        if (b.Value3 == 1 && attackerAttrType != b.Value2) continue;
+                    }
+                    cutPct = RawToPercent(rawEff);
+                    break;
+
+                case 909: // PassiveDamageCutRace
+                    if (b.Value2 > 0 && attackerCamp > 0)
+                    {
+                        if (b.Value3 == 2 && attackerCamp == b.Value2) continue;
+                        if (b.Value3 == 1 && attackerCamp != b.Value2) continue;
+                    }
+                    cutPct = RawToPercent(rawEff);
+                    break;
+
+                case 925: // PassiveDamageDownRush: decays by v2 (0.01% units) per Rush count
+                {
+                    double remRaw = rawEff - (double)b.Value2 * effRush;
+                    cutPct = remRaw > 0.0 ? remRaw / SkillValuePercentDivisor : 0.0;
+                    break;
+                }
+
+                case 929: // PassiveDamageCutUnderRush: active when rush < v2
+                    if (b.Value2 > 0 && effRush >= b.Value2) continue;
+                    cutPct = RawToPercent(rawEff);
+                    break;
+
+                case 926: // PassiveDamageCutRushCount: active when rush >= v2
+                    if (b.Value2 > 0 && effRush < b.Value2) continue;
+                    cutPct = RawToPercent(rawEff);
+                    break;
+
+                case 927: // PassiveDamageCutNoCritical: active on non-crit hits
+                    if (isCritical) continue;
+                    cutPct = RawToPercent(rawEff);
+                    break;
+
+                case 919: // PassiveDamageCutUnison: active on Unison hits
+                    if (!isUnison) continue;
+                    cutPct = RawToPercent(rawEff);
+                    break;
+
+                case 933: // PassiveDamageCutStunUnit: active while defender is stunned
+                    if (!targetIsStunned) continue;
+                    cutPct = RawToPercent(rawEff);
+                    break;
+
+                default:
+                    cutPct = RawToPercent(rawEff);
+                    break;
+            }
+
+            if (cutPct <= 0.0) continue;
+            if (cutPct >= 100.0) return 100.0;
+            mult *= (1.0 - cutPct / 100.0);
+        }
+
+        double combined = (1.0 - mult) * 100.0;
+        return combined > 0.0 ? combined : 0.0;
     }
 }

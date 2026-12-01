@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- Single source of truth for TskAnalyzer version -->
-    <TskVersion>0.2.4</TskVersion>
+    <TskVersion>0.2.5</TskVersion>
     <Version>$(TskVersion)</Version>
     <AssemblyVersion>$(TskVersion).0</AssemblyVersion>
     <FileVersion>$(TskVersion).0</FileVersion>

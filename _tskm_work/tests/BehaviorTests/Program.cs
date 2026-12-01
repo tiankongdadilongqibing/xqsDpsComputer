@@ -13,7 +13,7 @@ namespace BehaviorTests;
 
 internal static class Program
 {
-    private const int ExpectedCases = 72;
+    private const int ExpectedCases = 74;
 
     private static int _passed;
     private static int _failed;
@@ -778,7 +778,10 @@ internal static class Program
             Eq("", okReason);
             True(!DamageFormulaPolicy.ValidateDamageHookArgs(-10, 500, 15, out string negDmg));
             True(negDmg.Contains("damage="));
-            True(!DamageFormulaPolicy.ValidateDamageHookArgs(100, -1, 15, out string negRate));
+            // Negative rawRate (e.g. -69) is valid on enemies with PassiveDamageDownRush (925)
+            True(DamageFormulaPolicy.ValidateDamageHookArgs(778, -69, 6, out string cutOk));
+            Eq("", cutOk);
+            True(!DamageFormulaPolicy.ValidateDamageHookArgs(100, -5000, 15, out string negRate));
             True(negRate.Contains("rawRate="));
             True(!DamageFormulaPolicy.ValidateDamageHookArgs(100, 100, 1050, out string badCt));
             True(badCt.Contains("ct="));
@@ -1101,6 +1104,49 @@ internal static class Program
             Near(2.0, br.C_AttrMult, 1e-6, "C bracket must be 1.5 + 0.5 = 2.0");
             // Live 0015 verification: even at Rush=305, without 30043 G remains capped at 6.70x
             Near(6.70, br.G_RushMult, 1e-6, "G bracket must stay capped at 6.70x without OverRush 30043");
+        });
+
+        Case("buff.damage_cut_915_x_925_multiplicative_and_rush_decay", () =>
+        {
+            // Verified on live B-261129-185607-0014.jsonl enemy passives:
+            //   915 PassiveDamageCutType (v1=6000 -> 60%, v2=4 Light, v3=2 exclude Light)
+            //   925 PassiveDamageDownRush (v1=7000 -> 70%, v2=100 -> -1% per Rush)
+            var enemyBuffs = new List<BuffSnapshot>
+            {
+                new BuffSnapshot { SkillType = 915, Value1 = 6000, Value2 = 4, Value3 = 2, RemainingCt = 9999 },
+                new BuffSnapshot { SkillType = 925, Value1 = 7000, Value2 = 100, Value3 = -1, RemainingCt = 9999 },
+            };
+
+            // Non-Light (attr=5 Dark) at Rush 0: (1 - 0.60) * (1 - 0.70) = 0.12 -> combined cut = 88.0%
+            double cutDarkR0 = BuffCatalogPolicy.SummarizeDamageCutPercent(enemyBuffs, attackerAttrType: 5, rushBefore: 0);
+            Near(88.0, cutDarkR0, 1e-6, "60% x 70% must multiply to I=0.12 (88% cut), NOT clamp to 0");
+            var brDarkR0 = DamageFormulaPolicy.BuildBrackets(100, 0, false, 0, 0, 0, false, 0, 0, 0, 0, 1, 101, 0, 0, cutDarkR0);
+            Near(0.12, brDarkR0.I_DamageCutMult, 1e-6);
+
+            // Light (attr=4) at Rush 0: 915 excluded -> only 925 (70% cut) -> I = 0.30
+            double cutLightR0 = BuffCatalogPolicy.SummarizeDamageCutPercent(enemyBuffs, attackerAttrType: 4, rushBefore: 0);
+            Near(70.0, cutLightR0, 1e-6, "Light attacker must bypass 915 (v2=4, v3=2)");
+
+            // Non-Light at Rush 34: 915 (60%) x 925 (70% - 34% = 36%) -> I = 0.40 * 0.64 = 0.256 (74.4% cut)
+            double cutDarkR34 = BuffCatalogPolicy.SummarizeDamageCutPercent(enemyBuffs, attackerAttrType: 5, rushBefore: 34);
+            Near(74.4, cutDarkR34, 1e-6, "Rush=34 must decay 925 from 70% to 36%, yielding I=0.256");
+
+            // Non-Light at Rush 70+: 925 fully decayed (0%), only 915 (60%) remains
+            double cutDarkR80 = BuffCatalogPolicy.SummarizeDamageCutPercent(enemyBuffs, attackerAttrType: 5, rushBefore: 80);
+            Near(60.0, cutDarkR80, 1e-6, "Rush>=70 must decay 925 to 0%");
+        });
+
+        Case("buff.atk_down_400_subtracts_from_atk_pct", () =>
+        {
+            var buffs = new List<BuffSnapshot>
+            {
+                new BuffSnapshot { SkillType = 300, Value1 = 15000, RemainingCt = 20 },
+                new BuffSnapshot { SkillType = 400, Value1 = 8333, RemainingCt = 15 },
+            };
+            var (atkPct, _, _, _, _, _, _, _, _) = BuffCatalogPolicy.SummarizeUnitBuffs(buffs);
+            Near(66.67, atkPct, 1e-4, "400 AtkDown must subtract from ATK% total");
+            Eq(BuffCatalogPolicy.CatDmgCut, BuffCatalogPolicy.DescribeSkillType(925).Category);
+            Eq(BuffCatalogPolicy.CatBarrier, BuffCatalogPolicy.DescribeSkillType(346).Category);
         });
     }
 }

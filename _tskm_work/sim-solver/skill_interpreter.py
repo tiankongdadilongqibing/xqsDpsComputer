@@ -17,12 +17,14 @@ ATK_UP_TYPES: Set[int] = {
     300, 320, 325, 336, 337, 340, 349, 360, 362, 363,
     378, 380, 381, 389, 397, 30003, 30009, 30027, 30035, 30036, 30037,
 }
+ATK_DOWN_TYPES: Set[int] = {400}
 CRIT_RATE_TYPES: Set[int] = {301, 321, 341, 385, 399, 30052}
-CRIT_DMG_TYPES: Set[int] = {357, 366, 373, 374, 382, 398, 30000, 30001, 30007, 30042, 30060, 2001, 2021, 3006}
+CRIT_DMG_TYPES: Set[int] = {357, 366, 373, 374, 382, 398, 30000, 30001, 30007, 30010, 30042, 30060, 2001, 2021, 3006}
 CT_RED_TYPES: Set[int] = {302, 322, 327, 342, 388, 390, 394, 30002}
 WEIGHT_UP_TYPES: Set[int] = {303, 323, 328}
 DMG_TAKEN_DOWN_TYPES: Set[int] = {304, 324, 329, 344}
-BARRIER_TYPES: Set[int] = {308, 318, 395}
+BARRIER_TYPES: Set[int] = {308, 318, 346, 395}
+DAMAGE_CUT_TYPES: Set[int] = {909, 913, 915, 919, 922, 923, 925, 926, 927, 928, 929, 933, 935, 940}
 DMG_TAKEN_UP_TYPES: Set[int] = {404, 410, 411, 412, 415, 418, 419, 420, 421, 422, 424, 426, 428, 441, 442, 447}
 NAMED_DEBUFF_DEFAULTS: Dict[int, float] = {
     414: 50.0,  # Target
@@ -48,19 +50,24 @@ EX_GAUGE_UP_TYPES: Set[int] = {713, 718}
 HEAL_TYPES: Set[int] = {600, 601, 602, 605, 606, 607, 608}
 STUN_RECOVERY_TYPES: Set[int] = {603}
 STUN_GAUGE_DOWN_TYPES: Set[int] = {732}
-OVERWRITE_FORM_TYPES: Set[int] = {703, 707}
+OVERWRITE_FORM_TYPES: Set[int] = {703, 707, 717, 720}
 STACK_LEVEL_TYPES: Set[int] = {746, 747, 751, 752}
 SUB_RACE_TYPE: int = 377
-META_PASSTHROUGH_TYPES: Set[int] = {376, 377, 702, 716, 749, 750, 900, 918, 2012, 3005, 30006, 30008}
+META_PASSTHROUGH_TYPES: Set[int] = {
+    376, 377, 403, 417, 701, 702, 715, 716, 745, 749, 750,
+    900, 918, 932, 2012, 3005, 5000, 30006, 30008, 30011, 30051,
+}
 
 ALL_KNOWN_EFFECT_TYPES: Set[int] = (
     ATK_UP_TYPES
+    | ATK_DOWN_TYPES
     | CRIT_RATE_TYPES
     | CRIT_DMG_TYPES
     | CT_RED_TYPES
     | WEIGHT_UP_TYPES
     | DMG_TAKEN_DOWN_TYPES
     | BARRIER_TYPES
+    | DAMAGE_CUT_TYPES
     | DMG_TAKEN_UP_TYPES
     | set(NAMED_DEBUFF_DEFAULTS.keys())
     | ATTACK_EFFECT_TYPES
@@ -220,6 +227,76 @@ def compute_dynamic_effect_pct(
         )
         return float(v1 * max(1, cnt)) / 100.0
     return effect_value_scaled(effect_type, v1)
+
+
+def compute_damage_cut_pct(
+    cuts: Tuple[Tuple[int, float, int, int], ...],
+    attacker_attr: int = 0,
+    attacker_camp: int = 0,
+    rush_before: int = 0,
+    is_unison: bool = False,
+    is_critical: bool = False,
+    target_stunned: bool = False,
+) -> float:
+    """
+    Exact Python mirror of C# BuffCatalogPolicy.SummarizeDamageCutPercent:
+    combines multiplicative Cut passives into effective percentage (1 - Π(1 - cut_i/100)) * 100.
+    Each entry is (skill_type, base_cut_pct, v2, v3).
+    """
+    if not cuts:
+        return 0.0
+    mult = 1.0
+    eff_rush = rush_before if rush_before > 0 else 0
+    for st, base_pct, v2, v3 in cuts:
+        cut_pct = 0.0
+        if st == 915:  # PassiveDamageCutType
+            if v2 > 0 and attacker_attr > 0:
+                if v3 == 2 and attacker_attr == v2:
+                    continue
+                if v3 == 1 and attacker_attr != v2:
+                    continue
+            cut_pct = base_pct
+        elif st == 909:  # PassiveDamageCutRace
+            if v2 > 0 and attacker_camp > 0:
+                if v3 == 2 and attacker_camp == v2:
+                    continue
+                if v3 == 1 and attacker_camp != v2:
+                    continue
+            cut_pct = base_pct
+        elif st == 925:  # PassiveDamageDownRush: decays by v2 (0.01% units) per Rush
+            rem_pct = base_pct - (float(v2) / 100.0) * eff_rush
+            cut_pct = rem_pct if rem_pct > 0.0 else 0.0
+        elif st == 929:  # PassiveDamageCutUnderRush
+            if v2 > 0 and eff_rush >= v2:
+                continue
+            cut_pct = base_pct
+        elif st == 926:  # PassiveDamageCutRushCount
+            if v2 > 0 and eff_rush < v2:
+                continue
+            cut_pct = base_pct
+        elif st == 927:  # PassiveDamageCutNoCritical
+            if is_critical:
+                continue
+            cut_pct = base_pct
+        elif st == 919:  # PassiveDamageCutUnison
+            if not is_unison:
+                continue
+            cut_pct = base_pct
+        elif st == 933:  # PassiveDamageCutStunUnit
+            if not target_stunned:
+                continue
+            cut_pct = base_pct
+        else:
+            cut_pct = base_pct
+
+        if cut_pct <= 0.0:
+            continue
+        if cut_pct >= 100.0:
+            return 100.0
+        mult *= (1.0 - cut_pct / 100.0)
+
+    combined = (1.0 - mult) * 100.0
+    return combined if combined > 0.0 else 0.0
 
 
 def resolve_ally_targets(
