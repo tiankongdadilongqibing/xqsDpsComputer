@@ -29,6 +29,9 @@ class LoadedEffect:
     target_val2: int = 0
     target_val3: int = 0
     apply_type: int = 0
+    apply_v1: int = 0
+    apply_v2: int = 0
+    apply_v3: int = 0
 
 
 @dataclass
@@ -70,6 +73,10 @@ class LoadedUnit:
     fastest_ct_lock: bool = False
     passive_adv_dmg_pct: float = 0.0
     passive_stun_dmg_pct: float = 0.0
+    skill_power_mult: float = 1.0
+    spec_gauge_now: int = 0
+    spec_gauge_max: int = 0
+    explosion_lv: int = 0
     sub_races: List[int] = field(default_factory=list)
     damage_cuts: List[Tuple[int, float, int, int]] = field(default_factory=list)
     initial_buffs: List[Tuple[int, float, int]] = field(default_factory=list)
@@ -120,12 +127,16 @@ class LoadedRoster:
     warnings: List[str] = field(default_factory=list)
 
 
-def _parse_skills(raw_skills: list) -> Tuple[List[LoadedSkill], List[LoadedSkill], bool, float, float, List[Tuple[int, float, int, int]]]:
+def _parse_skills(
+    raw_skills: list,
+    is_sister: bool = False,
+) -> Tuple[List[LoadedSkill], List[LoadedSkill], bool, float, float, List[Tuple[int, float, int, int]], float]:
     active: List[LoadedSkill] = []
     passive: List[LoadedSkill] = []
     fastest_lock = False
     adv_dmg_pct = 0.0
     stun_dmg_pct = 0.0
+    skill_power_mult = 1.0
     damage_cuts: List[Tuple[int, float, int, int]] = []
     _cut_types = {909, 913, 915, 919, 922, 923, 925, 926, 927, 928, 929, 933, 935, 940}
 
@@ -149,6 +160,9 @@ def _parse_skills(raw_skills: list) -> Tuple[List[LoadedSkill], List[LoadedSkill
                     target_val2=int(ef.get("target_val2", ef.get("effect_target_value_2", 0)) or 0),
                     target_val3=int(ef.get("target_val3", ef.get("effect_target_value_3", 0)) or 0),
                     apply_type=int(ef.get("apply_type", 0) or 0),
+                    apply_v1=int(ef.get("apply_v1", ef.get("apply_value_1", 0)) or 0),
+                    apply_v2=int(ef.get("apply_v2", ef.get("apply_value_2", 0)) or 0),
+                    apply_v3=int(ef.get("apply_v3", ef.get("apply_value_3", 0)) or 0),
                 )
             )
         ls = LoadedSkill(
@@ -162,20 +176,29 @@ def _parse_skills(raw_skills: list) -> Tuple[List[LoadedSkill], List[LoadedSkill
             effects=effs,
         )
         if cost_ex < 0:
-            passive.append(ls)
-            for ef in effs:
-                if ef.effect_type == 3005 and ef.v1 >= 100:
-                    fastest_lock = True
-                elif ef.effect_type in (2000, 3003):
-                    adv_dmg_pct += ef.v1 / 100.0
-                elif ef.effect_type in (3004, 30013):
-                    stun_dmg_pct += ef.v1 / 100.0
-                elif ef.effect_type in _cut_types and ef.v1 > 0:
-                    damage_cuts.append((ef.effect_type, ef.v1 / 100.0, ef.v2, ef.v3))
+            # Sister active skills also report cost_ex == -1 in battle_start; distinguish by timed/active opcodes
+            if is_sister and effs and (
+                any(0 < ef.time < 999 for ef in effs)
+                or any(ef.effect_type in (705, 713, 2012) for ef in effs)
+            ):
+                active.append(ls)
+            else:
+                passive.append(ls)
+                for ef in effs:
+                    if ef.effect_type == 3005 and ef.v1 >= 100:
+                        fastest_lock = True
+                    elif ef.effect_type in (2000, 3003):
+                        adv_dmg_pct += ef.v1 / 100.0
+                    elif ef.effect_type in (3004, 30013):
+                        stun_dmg_pct += ef.v1 / 100.0
+                    elif ef.effect_type == 801 and ef.v1 >= 100:
+                        skill_power_mult = max(skill_power_mult, ef.v1 / 100.0)
+                    elif ef.effect_type in _cut_types and ef.v1 > 0:
+                        damage_cuts.append((ef.effect_type, ef.v1 / 100.0, ef.v2, ef.v3))
         else:
             active.append(ls)
 
-    return active, passive, fastest_lock, adv_dmg_pct, stun_dmg_pct, damage_cuts
+    return active, passive, fastest_lock, adv_dmg_pct, stun_dmg_pct, damage_cuts, skill_power_mult
 
 
 def _parse_api_sync_payloads(events: List[dict], warnings: List[str]) -> Dict[str, dict]:
@@ -251,7 +274,7 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
                     api_unit_meta[uid] = item
 
     def _build_unit(raw: dict, is_player: bool) -> LoadedUnit:
-        active, passive, fast_lock, adv_pct, stun_pct, dmg_cuts = _parse_skills(raw.get("skills", []))
+        active, passive, fast_lock, adv_pct, stun_pct, dmg_cuts, sk_pow = _parse_skills(raw.get("skills", []))
         min_wt = int(raw.get("min_wt", 12) or 12)
         max_wt = int(raw.get("max_wt", max(min_wt, 15)) or max(min_wt, 15))
         init_min = int(raw.get("init_min_wt", min_wt) or min_wt)
@@ -287,6 +310,7 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
             fastest_ct_lock=fast_lock,
             passive_adv_dmg_pct=adv_pct,
             passive_stun_dmg_pct=stun_pct,
+            skill_power_mult=sk_pow,
             damage_cuts=dmg_cuts,
             active_skills=active,
             passive_skills=passive,
@@ -298,7 +322,7 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
 
     # Parse sisters, distinguishing Stage-2 base ATK% (3000/3001-style passive) vs Stage-4 battle ATK% (300/320/340)
     for idx, raw_s in enumerate(start.get("sisters", [])):
-        active_s, passive_s, _, _, _, _ = _parse_skills(raw_s.get("skills", []))
+        active_s, passive_s, _, _, _, _, _ = _parse_skills(raw_s.get("skills", []), is_sister=True)
         stage2_pct = 0.0
         stage4_pct = 0.0
         for psk in passive_s:
@@ -415,6 +439,12 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
                 tgt.weight = int(tu["weight"])
             if int(tu.get("base_ex_rate", 0) or 0) > 0:
                 tgt.ex_rate = int(tu["base_ex_rate"])
+            if tu.get("spec_g") is not None:
+                tgt.spec_gauge_now = int(tu.get("spec_g") or 0)
+            if tu.get("spec_max") is not None and int(tu.get("spec_max") or 0) > 0:
+                tgt.spec_gauge_max = int(tu["spec_max"])
+            if tu.get("exp_lv") is not None:
+                tgt.explosion_lv = int(tu.get("exp_lv") or 0)
             tgt.is_boss = bool(tu.get("boss", tgt.is_boss))
             for tb in tu.get("buffs", []) or []:
                 if int(tb.get("type", 0) or 0) == 377 and int(tb.get("val", 0) or 0) > 0:
@@ -477,7 +507,14 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
         )
     w0_max_hp = roster.waves[0].enemy_team_max_hp if roster.waves else 0
     if w0_max_hp > 0:
-        if (summary and str(summary.get("result", "")) == "END" and logged_dmg > w0_max_hp * 1.05) or (
+        # True infinite-HP damage races have huge boss HP (>=100M) or short CT limits (<=30CT),
+        # preventing normal 180CT stages with Overkill clears from being misclassified as infinite HP.
+        if (
+            summary
+            and str(summary.get("result", "")) == "END"
+            and logged_dmg > w0_max_hp * 1.05
+            and (w0_max_hp >= 100_000_000 or roster.time_limit_ct <= 30)
+        ) or (
             roster.time_limit_ct <= 30 and w0_max_hp >= 500_000_000 and len(roster.waves) == 1
         ):
             roster.infinite_hp = True

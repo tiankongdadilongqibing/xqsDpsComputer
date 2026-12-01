@@ -130,6 +130,7 @@ def extract_actual_decisions(events: List[dict]) -> List[ActionDecision]:
     ordered = [by_seq[k] for k in sorted(by_seq.keys())]
 
     decisions: List[ActionDecision] = []
+    pending_sisters: List[int] = []
     for c in ordered:
         cmd = str(c.get("command", ""))
         ct = int(c.get("ct", 0))
@@ -137,11 +138,27 @@ def extract_actual_decisions(events: List[dict]) -> List[ActionDecision]:
         tgt = int(c.get("target_slot", 0))
         actors = [int(a) for a in (c.get("actors", []) or []) if isinstance(a, int)]
         ret_cts = [int(r) for r in (c.get("return_ct", []) or []) if isinstance(r, int) and r > 0]
+        if cmd == "Sister":
+            if decisions and decisions[-1].kind == "ATTACK" and decisions[-1].ct == ct:
+                decisions[-1].sister_triggers.append(ldr)
+            else:
+                pending_sisters.append(ldr)
+            continue
         if cmd in ("Attack", "Charge", "Unison"):
             kind = "ATTACK" if cmd == "Attack" else ("CHARGE" if cmd == "Charge" else "UNISON_WAIT")
-            dec = ActionDecision(ct=ct, kind=kind, leader_slot=ldr, target_slot=tgt, ex_choices={}, logged_actors=actors)
+            dec = ActionDecision(
+                ct=ct,
+                kind=kind,
+                leader_slot=ldr,
+                target_slot=tgt,
+                ex_choices={},
+                logged_actors=actors,
+                sister_triggers=list(pending_sisters) if kind == "ATTACK" else [],
+            )
+            if kind == "ATTACK":
+                pending_sisters.clear()
             if actors and len(ret_cts) == len(actors):
-                for sl, rc in zip(actors, ret_cts):
+                for sl, rc in zip(sorted(actors), ret_cts):
                     dec.recorded_return_cts[sl] = rc
             decisions.append(dec)
         elif cmd in ("Ex1", "Ex2"):
@@ -162,9 +179,9 @@ def extract_actual_decisions(events: List[dict]) -> List[ActionDecision]:
                 dec.ex_skill_names[ldr] = sname
             if acost is not None and int(acost) >= 0:
                 dec.ex_costs[ldr] = int(acost)
-            # Attach return_ct recorded on the trailing Ex commit when it matches the turn's actors
+            # Attach return_ct recorded on the trailing Ex commit (game logs SetMoveBack in slot order 0..4)
             if ret_cts and dec.logged_actors and len(ret_cts) == len(dec.logged_actors):
-                for sl, rc in zip(dec.logged_actors, ret_cts):
+                for sl, rc in zip(sorted(dec.logged_actors), ret_cts):
                     dec.recorded_return_cts[sl] = rc
             elif len(ret_cts) == 1 and len(dec.logged_actors) <= 1:
                 dec.recorded_return_cts[ldr] = ret_cts[0]
@@ -368,8 +385,13 @@ def analyze_battle_file(
             beam_width=beam_width,
             max_decisions=max_decisions,
             base_ct_mode=base_ct_mode,
+            seed_decisions=actual_decisions if init_state.infinite_hp else None,
         )
         opt = beam_res.best_state
+        if objective == "total_war" and actual_replay.total_war_score() > opt.total_war_score() and actual_replay.total_player_damage > opt.total_player_damage:
+            opt = actual_replay
+        elif objective == "max_damage" and actual_replay.total_player_damage > opt.total_player_damage:
+            opt = actual_replay
         explored_nodes = beam_res.explored_nodes
         tt_pruned = beam_res.tt_pruned
         eff_beam_w = beam_res.beam_width

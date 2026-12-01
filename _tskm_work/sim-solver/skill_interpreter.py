@@ -208,11 +208,21 @@ def compute_dynamic_effect_pct(
     v3: int,
     alive_allies: list,
     caster_stack_level: int = 0,
+    caster_skill_power_mult: float = 1.0,
+    caster_role: int = 0,
 ) -> float:
-    """Generic dynamic scaling for bitmask-count and stack-level buff/debuff opcodes (0.01% units -> %)."""
-    if effect_type == 380:  # Stage/stepped ATK+ (v1 base, v2 step, v3 cap; e.g. 1800/200/30000 -> 300%)
+    """Generic dynamic scaling for bitmask-count, stack-level, and 801 skill-power buff/debuff opcodes (0.01% units -> %)."""
+    if effect_type == 380:  # Stage/stepped ATK+ (v1 base, v2 step, v3 cap; scales with 801 skill power)
         raw = v3 if v3 > v1 else v1
+        if caster_skill_power_mult > 1.0:
+            # Verified on live 0015 (SUP 801=150): 1800/200/30000 -> 2700/.../44700 (~1.49x = 1.5x - 300)
+            buff_mult = caster_skill_power_mult if caster_role == 4 else (1.0 + 0.5 * (caster_skill_power_mult - 1.0))
+            raw = int(round(raw * buff_mult))
         return float(raw) / 100.0
+    if effect_type == 300 and caster_skill_power_mult > 1.0:
+        # Verified on live 0015: SUP (role=4, 801=150) 10000 -> 15000 (1.50x); ATK (role=1, 801=150) 30000 -> 37500 (1.25x)
+        buff_mult = caster_skill_power_mult if caster_role == 4 else (1.0 + 0.5 * (caster_skill_power_mult - 1.0))
+        return float(v1) * buff_mult / 100.0
     if effect_type == 447:  # DmgUpExplosionLv / generic stack-scaled vulnerability
         raw = v1 + v2 * max(0, caster_stack_level)
         if v3 > 0 and raw > v3:
@@ -314,10 +324,16 @@ def resolve_ally_targets(
         return [actor]
     if target_type == 3:  # AllyAll
         return list(alive_allies)
-    if target_type == 23:  # AllyTargetNoteFront
-        return [min(alive_allies, key=lambda u: (u.ct_pos, u.slot))]
-    if target_type == 25:  # AllyTargetNoteLast
-        return [max(alive_allies, key=lambda u: (u.ct_pos, -u.slot))]
+    if target_type == 23:  # AllyTargetNoteFront (all allies tied at the front-most positive CT position)
+        on_track = [u for u in alive_allies if u.ct_pos > 0]
+        pool = on_track if on_track else alive_allies
+        min_ct = min(u.ct_pos for u in pool)
+        return [u for u in pool if u.ct_pos == min_ct]
+    if target_type == 25:  # AllyTargetNoteLast (all allies tied at the rear-most CT position)
+        on_track = [u for u in alive_allies if u.ct_pos > 0]
+        pool = on_track if on_track else alive_allies
+        max_ct = max(u.ct_pos for u in pool)
+        return [u for u in pool if u.ct_pos == max_ct]
     if target_type == 26:  # AllyTargetStan
         stunned = [u for u in alive_allies if u.is_stun]
         return stunned or [actor]
@@ -345,21 +361,30 @@ def resolve_ally_targets(
     if target_type == 47 and target_val > 0:  # AllyTargetType (attr)
         matched = [u for u in alive_allies if u.attr == target_val]
         return matched or [actor]
-    if target_type == 48 and target_val > 0:  # AllyTargetRace (camp)
-        matched = [u for u in alive_allies if getattr(u, "camp", 0) == target_val]
+    if target_type == 48 and target_val > 0:  # AllyTargetRace (camp or race bitmask incl. SubRace 377)
+        matched = [
+            u for u in alive_allies
+            if getattr(u, "camp", 0) == target_val
+            or unit_matches_bitmask(2, target_val, getattr(u, "attr", 0), getattr(u, "camp", 0), getattr(u, "sub_races", None))
+        ]
         return matched or list(alive_allies)
-    if target_type == 50:  # AllyTargetTypeOrRace
+    if target_type == 50:  # AllyTargetTypeOrRace (target_val=attr, target_val2=camp/race BITMASK incl. SubRace 377)
         if target_val > 0 or target_val2 > 0:
             matched = [
                 u for u in alive_allies
                 if (target_val > 0 and u.attr == target_val)
-                or (target_val2 > 0 and getattr(u, "camp", 0) == target_val2)
+                or (
+                    target_val2 > 0
+                    and unit_matches_bitmask(2, target_val2, getattr(u, "attr", 0), getattr(u, "camp", 0), getattr(u, "sub_races", None))
+                )
             ]
             if matched:
                 return matched
         return list(alive_allies)
     if target_type == 51:  # AllyTargetTypeAndAttackType
         return list(alive_allies)
+    if target_type == 300:  # Sister/Special ally-all or unison target
+        return list(unison_allies) if unison_allies else list(alive_allies)
     # Fallback: single/self if unknown small code, else all allies
     return [actor] if target_type <= 2 else list(alive_allies)
 

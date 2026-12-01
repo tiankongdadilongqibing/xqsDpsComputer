@@ -312,6 +312,90 @@ class ExAuditTests(unittest.TestCase):
         self.assertIn("99999", html_doc)
         self.assertIn("推荐轴鲁棒性", html_doc)
 
+    def test_wp4_task45_awakening_801_apply_type_and_bitmask_targets(self) -> None:
+        from engine import build_state_from_roster
+        from roster_loader import load_roster_from_events
+        from skill_interpreter import resolve_ally_targets
+
+        events = [
+            {
+                "type": "battle_start",
+                "battle_ref": "B-wp4-45",
+                "time_limit_ct": 180,
+                "enemy_team_max_hp": 700_000,
+                "allies": [
+                    {
+                        "slot": 0, "unit_id": 1001, "name": "SupA", "attr": 5, "camp": 2, "role": 4, "atk": 2000,
+                        "skills": [
+                            {"id": -1, "spec_id": -1, "sk_type": 1, "lv": 10, "cost_ex": 90, "name": "Pull",
+                             "effects": [{"type": 705, "v1": 3, "target": 23}]},
+                            {"id": -1, "spec_id": -1, "sk_type": 1, "lv": 10, "cost_ex": 170, "name": "SupBuff",
+                             "effects": [
+                                 {"type": 380, "v1": 1800, "v2": 200, "v3": 30000, "time": 30, "target": 50, "target_val": 0, "target_val2": 3},
+                                 {"type": 302, "v1": 1000, "time": 25, "target": 3},
+                                 {"type": 707, "v1": 2500, "time": 25, "target": 3, "apply_type": 39},
+                             ]},
+                            {"id": -1, "sk_type": 3, "cost_ex": -1, "effects": [{"type": 801, "v1": 150}]},
+                        ],
+                    },
+                    {
+                        "slot": 1, "unit_id": 1002, "name": "CarryB", "attr": 4, "camp": 2, "role": 1, "atk": 5000, "crit": 100,
+                        "skills": [
+                            {"id": -1, "spec_id": -1, "sk_type": 1, "lv": 10, "cost_ex": 90, "name": "B1", "effects": [{"type": 100, "v1": 10000, "target": 2}]},
+                            {"id": -1, "spec_id": -1, "sk_type": 1, "lv": 10, "cost_ex": 180, "name": "B2",
+                             "effects": [
+                                 {"type": 300, "v1": 30000, "time": 30, "target": 3, "apply_type": 37, "apply_v1": 2, "apply_v2": 2},
+                                 {"type": 300, "v1": 30000, "time": 30, "target": 3, "apply_type": 37, "apply_v1": 3, "apply_v2": 2},
+                                 {"type": 100, "v1": 20000, "target": 2},
+                             ]},
+                            {"id": -1, "sk_type": 3, "cost_ex": -1, "effects": [{"type": 801, "v1": 150}]},
+                            {"id": 10023, "spec_id": -1, "sk_type": 8, "lv": 10, "cost_ex": 180, "name": "AwakB",
+                             "effects": [{"type": 119, "v1": 240000, "v2": 20000, "target": 2}]},
+                            {"id": 10024, "spec_id": -1, "sk_type": 8, "lv": 1, "cost_ex": 180, "name": "AwakEntry",
+                             "effects": [{"type": 30006, "v1": 0, "time": 15, "target": 1}]},
+                            {"id": 10025, "spec_id": -1, "sk_type": 8, "lv": 1, "cost_ex": 180, "name": "AwakExit",
+                             "effects": [{"type": 716, "v1": 378, "target": 1}]},
+                        ],
+                    },
+                ],
+                "enemies": [{"slot": 0, "unit_id": 9001, "name": "Mob", "attr": 5, "hp": 700_000, "atk": 500}],
+            },
+            {
+                "type": "tick_snapshot", "ct": 0, "phase": "AfterQTE",
+                "player_team": {"hp": 50000, "max_hp": 50000, "ex": 400},
+                "enemy_team": {"hp": 700_000, "max_hp": 700_000, "stun": 8, "max_stun": 8},
+                "units": [
+                    {"slot": 0, "is_player": True, "ct_pos": 0, "base_atk": 2000, "buffs": [{"type": 377, "val": 1, "rem_ct": 9999}]},
+                    {"slot": 1, "is_player": True, "ct_pos": 4, "base_atk": 5000, "spec_g": 2, "spec_max": 10, "buffs": []},
+                    {"slot": 0, "is_player": False, "ct_pos": 15, "base_atk": 500, "buffs": []},
+                ],
+            },
+            {"type": "battle_summary", "result": "END", "total_player_damage": 1_250_000},
+        ]
+        roster = load_roster_from_events(events)
+        self.assertFalse(roster.infinite_hp, "180CT 700k stage with Overkill must NOT be misclassified as infinite_hp")
+        st = build_state_from_roster(roster)
+        sup, carry = st.allies[0], st.allies[1]
+        self.assertEqual(len(sup.skills), 2)
+        self.assertEqual(len(carry.skills), 2)
+        self.assertEqual(len(carry.specific_skills), 1)
+        self.assertEqual(len(carry.awakening_triggers), 1, "716-only exit skill must not be in awakening_triggers")
+        self.assertAlmostEqual(sup.skill_power_mult, 1.5, places=4)
+
+        front = resolve_ally_targets(23, sup, st.allies)
+        self.assertEqual([u.slot for u in front], [1])
+        bm_tgts = resolve_ally_targets(50, sup, st.allies, target_val=0, target_val2=3)
+        self.assertEqual([u.slot for u in bm_tgts], [0, 1])
+
+        apply_player_decision(st, ActionDecision(ct=0, kind="ATTACK", leader_slot=0, target_slot=0, ex_choices={0: 2}))
+        self.assertAlmostEqual(carry.atk_pct_sum(), 450.0, places=3)
+        self.assertAlmostEqual(carry.ct_reduction_pct(), 25.0, places=3)
+
+        carry.ct_pos = 0
+        st.player_ex = 400
+        apply_player_decision(st, ActionDecision(ct=1, kind="ATTACK", leader_slot=1, target_slot=0, ex_choices={1: 2}))
+        self.assertAlmostEqual(carry.atk_pct_sum(), 450.0 + 375.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

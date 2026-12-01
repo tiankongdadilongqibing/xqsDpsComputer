@@ -75,6 +75,7 @@ from skill_interpreter import (
     load_skill_overrides,
     resolve_ally_targets,
     resolve_enemy_targets,
+    unit_matches_bitmask,
 )
 
 
@@ -104,9 +105,11 @@ class StaticPassiveStats:
 _EMPTY_STATIC_PASSIVES = StaticPassiveStats()
 
 # Map pure-additive timed buff opcodes to a single canonical category key for (cat, rem_ct) aggregation
+# Keep 378 (AtkUpTransform) un-folded so transform bonus & 716 dispel remain distinguishable.
 _ADDITIVE_BUFF_CANON: Dict[int, int] = {}
 for _et in ATK_UP_TYPES:
-    _ADDITIVE_BUFF_CANON[_et] = 300
+    if _et != 378:
+        _ADDITIVE_BUFF_CANON[_et] = 300
 for _et in CRIT_RATE_TYPES:
     _ADDITIVE_BUFF_CANON[_et] = 301
 for _et in CRIT_DMG_TYPES:
@@ -222,6 +225,10 @@ class SimEffect:
     target: int = 0
     target_val: int = 0
     target_val2: int = 0
+    apply_type: int = 0
+    apply_v1: int = 0
+    apply_v2: int = 0
+    apply_v3: int = 0
 
 
 @dataclass
@@ -230,6 +237,8 @@ class SimSkill:
     name: str
     cost_ex: int
     cool_time: int = 0
+    lv: int = 1
+    skill_data_type: int = 0
     effects: List[SimEffect] = field(default_factory=list)
 
 
@@ -260,12 +269,17 @@ class SimUnit:
     fastest_ct_lock: bool = False
     passive_adv_dmg_pct: float = 0.0
     passive_stun_dmg_pct: float = 0.0
+    skill_power_mult: float = 1.0
     is_awakening: bool = False
+    spec_gauge_now: int = 0
+    spec_gauge_max: int = 0
+    ex_cast_count: int = 0
     stack_level: int = 0
     stack_max: int = 10
     sub_races: List[int] = field(default_factory=list)
     skills: List[SimSkill] = field(default_factory=list)
     specific_skills: List[SimSkill] = field(default_factory=list)
+    awakening_triggers: List[SimSkill] = field(default_factory=list)
     buffs: List[SimBuff] = field(default_factory=list)
     static_passives: StaticPassiveStats = _EMPTY_STATIC_PASSIVES
     _stats_dirty: bool = True
@@ -279,6 +293,8 @@ class SimUnit:
     _c_named: float = 0.0
     _c_ex_rate: float = 0.0
     _c_over_rush: bool = False
+    _c_god_attr: bool = False
+    _c_has_transform: bool = False
 
     def active_ex_skills(self) -> List[SimSkill]:
         """Return currently active EX1/EX2 list (automatically switching to specific_skills when awakening)."""
@@ -319,12 +335,17 @@ class SimUnit:
             fastest_ct_lock=self.fastest_ct_lock,
             passive_adv_dmg_pct=self.passive_adv_dmg_pct,
             passive_stun_dmg_pct=self.passive_stun_dmg_pct,
+            skill_power_mult=self.skill_power_mult,
             is_awakening=self.is_awakening,
+            spec_gauge_now=self.spec_gauge_now,
+            spec_gauge_max=self.spec_gauge_max,
+            ex_cast_count=self.ex_cast_count,
             stack_level=self.stack_level,
             stack_max=self.stack_max,
             sub_races=self.sub_races,
             skills=self.skills,
             specific_skills=self.specific_skills,
+            awakening_triggers=self.awakening_triggers,
             buffs=[SimBuff(b.skill_type, b.value, b.rem_ct) for b in self.buffs] if self.buffs else [],
             static_passives=self.static_passives,
             _stats_dirty=self._stats_dirty,
@@ -338,6 +359,8 @@ class SimUnit:
             _c_named=self._c_named,
             _c_ex_rate=self._c_ex_rate,
             _c_over_rush=self._c_over_rush,
+            _c_god_attr=self._c_god_attr,
+            _c_has_transform=self._c_has_transform,
         )
 
     def _recompute_stat_cache(self) -> None:
@@ -351,6 +374,8 @@ class SimUnit:
         dt_dn = sp.dmg_taken_down_pct
         ex_r = sp.ex_rate_pct
         over_rush = sp.has_over_rush
+        god_attr = False
+        has_transform = False
         named_seen = None
         named_total = 0.0
         if sp.named_debuffs:
@@ -383,6 +408,11 @@ class SimUnit:
                 atk -= b.value
             elif st == 30043:
                 over_rush = True
+            elif st == 30006:
+                god_attr = True
+            elif st == 378:
+                atk += b.value
+                has_transform = True
             elif st in ATK_UP_TYPES:
                 atk += b.value
             elif st in CRIT_RATE_TYPES:
@@ -416,6 +446,8 @@ class SimUnit:
         self._c_named = named_total
         self._c_ex_rate = ex_r
         self._c_over_rush = over_rush
+        self._c_god_attr = god_attr
+        self._c_has_transform = has_transform
         self._stats_dirty = False
 
     def atk_pct_sum(self) -> float:
@@ -462,6 +494,26 @@ class SimUnit:
         if self._stats_dirty:
             self._recompute_stat_cache()
         return self._c_over_rush
+
+    def has_god_attr(self) -> bool:
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_god_attr
+
+    def has_transform(self) -> bool:
+        if self._stats_dirty:
+            self._recompute_stat_cache()
+        return self._c_has_transform
+
+    def consume_return_ct_fix(self) -> Optional[int]:
+        """Consume an active 376 (MoveBackTargetFix) buff if present, returning the fixed return CT."""
+        for i, b in enumerate(self.buffs):
+            if b.skill_type == 376:
+                val = max(1, int(round(b.value)))
+                self.buffs.pop(i)
+                self._stats_dirty = True
+                return val
+        return None
 
     def ex_rate_buff_sum(self) -> float:
         if self._stats_dirty:
@@ -526,20 +578,25 @@ class SimUnit:
         buffs = self.buffs
         if not buffs:
             return []
+        has_expiring = False
+        for b in buffs:
+            rc = b.rem_ct
+            if rc < 999:
+                if rc > 1:
+                    b.rem_ct = rc - 1
+                else:
+                    has_expiring = True
+        if not has_expiring:
+            return []
         expired: List[SimBuff] = []
         kept: List[SimBuff] = []
         for b in buffs:
-            rc = b.rem_ct
-            if rc >= 999:
-                kept.append(b)
-            elif rc > 1:
-                b.rem_ct = rc - 1
-                kept.append(b)
-            else:
+            if b.rem_ct <= 1 and b.rem_ct < 999:
                 expired.append(b)
-        if expired:
-            self.buffs = kept
-            self._stats_dirty = True
+            else:
+                kept.append(b)
+        self.buffs = kept
+        self._stats_dirty = True
         return expired
 
 
@@ -590,6 +647,7 @@ class ActionDecision:
     ex_costs: Dict[int, int] = field(default_factory=dict)
     recorded_return_cts: Dict[int, int] = field(default_factory=dict)
     logged_actors: List[int] = field(default_factory=list)
+    sister_triggers: List[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1011,13 +1069,34 @@ def _brackets_dict(b) -> Dict[str, float]:
     }
 
 
+def _apply_cond_met(ef: SimEffect, alive_allies: List[SimUnit]) -> bool:
+    at = ef.apply_type
+    if at == 0:
+        return True
+    if at == 37 and ef.apply_v1 > 0 and ef.apply_v2 > 0:
+        bit = 1 << (ef.apply_v1 - 1)
+        cnt = 0
+        for a in alive_allies:
+            if unit_matches_bitmask(2, bit, a.attr, a.camp, a.sub_races):
+                cnt += 1
+        return cnt >= ef.apply_v2
+    if at == 53 and ef.apply_v2 > 0 and ef.apply_v3 > 0:
+        cnt = 0
+        for a in alive_allies:
+            if unit_matches_bitmask(2, ef.apply_v2, a.attr, a.camp, a.sub_races):
+                cnt += 1
+        return cnt >= ef.apply_v3
+    return True
+
+
 def _execute_ex_skill(
     state: BattleState,
     actor: SimUnit,
     skill: SimSkill,
     primary_target: SimUnit,
     unison_allies: List[SimUnit],
-    seg_out: List[SimSegmentDetail],
+    seg_out: Optional[List[SimSegmentDetail]],
+    is_sister_or_trigger: bool = False,
 ) -> Tuple[int, int]:
     """
     Execute an EX skill following exact TSK timing order:
@@ -1033,23 +1112,125 @@ def _execute_ex_skill(
 
     alive_allies = state.alive_allies()
     alive_enemies = state.alive_enemies()
+    eff_pow = 1.0 if is_sister_or_trigger else actor.skill_power_mult
+
+    # Fast-path: only allocate resolved_effects when skill actually contains a 707 IndividualOverWrite
+    raw_efs = skill.effects
+    has_707 = False
+    for _ef in raw_efs:
+        if _ef.effect_type == 707:
+            has_707 = True
+            break
+    if not has_707:
+        resolved_effects = raw_efs
+    else:
+        resolved_effects = []
+        n_efs = len(raw_efs)
+        idx_ef = 0
+        while idx_ef < n_efs:
+            ef = raw_efs[idx_ef]
+            if ef.effect_type in (703, 707):
+                resolved_effects.append(ef)
+                idx_ef += 1
+                continue
+            if (
+                idx_ef + 1 < n_efs
+                and raw_efs[idx_ef + 1].effect_type == 707
+                and raw_efs[idx_ef + 1].v1 > ef.v1
+                and (raw_efs[idx_ef + 1].target == ef.target or raw_efs[idx_ef + 1].target == 0)
+            ):
+                ov_ef = raw_efs[idx_ef + 1]
+                cond_met = (
+                    ov_ef.apply_type == 39
+                    or actor.stack_level > 0
+                    or actor.is_awakening
+                    or len(alive_allies) >= 5
+                )
+                if cond_met:
+                    ef = SimEffect(
+                        effect_type=ef.effect_type,
+                        v1=ov_ef.v1,
+                        v2=ov_ef.v2 if ov_ef.v2 > 0 else ef.v2,
+                        v3=ov_ef.v3 if ov_ef.v3 > 0 else ef.v3,
+                        time=ov_ef.time if ov_ef.time > 0 else ef.time,
+                        target=ef.target,
+                        target_val=ef.target_val,
+                        target_val2=ef.target_val2,
+                        apply_type=ef.apply_type,
+                    )
+                resolved_effects.append(ef)
+                idx_ef += 2
+                continue
+            resolved_effects.append(ef)
+            idx_ef += 1
 
     # Pass 1: Pre-damage buffs / debuffs / EX / pull / generic stack & form opcodes
-    for ef in skill.effects:
+    for ef in resolved_effects:
+        if not _apply_cond_met(ef, alive_allies):
+            continue
         et = ef.effect_type
-        val_scaled = compute_dynamic_effect_pct(et, ef.v1, ef.v2, ef.v3, alive_allies, actor.stack_level)
+        val_scaled = compute_dynamic_effect_pct(
+            et,
+            ef.v1,
+            ef.v2,
+            ef.v3,
+            alive_allies,
+            caster_stack_level=actor.stack_level,
+            caster_skill_power_mult=eff_pow,
+            caster_role=actor.role,
+        )
         dur = ef.time if ef.time > 0 else 20
 
         if et in OVERWRITE_FORM_TYPES:
-            # Generic OverWrite / Specific EX form toggle (e.g. 703/707)
+            # Generic OverWrite / ModeChange form toggle (e.g. 703/707/717/720 when standalone)
             targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
             for ally in targets:
                 if ally.specific_skills:
                     ally.is_awakening = True
         elif et in STACK_LEVEL_TYPES:
             # Generic stack counter (ExplosionLv 746/747, RevelationLv 751/752, etc.)
-            delta_lv = ef.v1 if ef.v1 != 0 else 1
-            actor.stack_level = max(0, min(actor.stack_max, actor.stack_level + delta_lv))
+            if et == 746:
+                actor.stack_max = max(actor.stack_max, ef.v2 if ef.v2 > 0 else 10)
+                if ef.v1 != 0:
+                    actor.stack_level = max(0, min(actor.stack_max, actor.stack_level + ef.v1))
+                elif actor.stack_level == 0:
+                    actor.stack_level = 1
+            elif et == 747:
+                step = (ef.v1 * 5) if (is_sister_or_trigger and ef.v1 == 1) else (ef.v1 if ef.v1 != 0 else 1)
+                actor.stack_level = max(0, min(actor.stack_max, actor.stack_level + step))
+            else:
+                delta_lv = ef.v1 if ef.v1 != 0 else 1
+                if et == 751 and ef.v3 > 0:
+                    actor.stack_max = max(actor.stack_max, ef.v3)
+                    delta_lv = ef.v2 if ef.v2 > 0 else 1
+                actor.stack_level = max(0, min(actor.stack_max, actor.stack_level + delta_lv))
+        elif et == 750:  # MoveShbNote: advances ExplosionLv when Explosion note is active
+            if actor.stack_level > 0:
+                actor.stack_level = min(actor.stack_max, actor.stack_level + 1)
+        elif et == 749:  # SetShbNote: initializes Explosion note
+            if actor.stack_level < 5:
+                actor.stack_level = min(actor.stack_max, actor.stack_level + 5)
+        elif et == 376:  # MoveBackTargetFix (fixes target's next return_ct to v1)
+            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
+            fix_ct = ef.v1 if ef.v1 > 0 else 1
+            for ally in targets:
+                ally.add_buff(376, float(fix_ct), max(1, dur))
+        elif et == 30006:  # GodAttr (always Elemental Advantage C=1.5+adv%)
+            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
+            for ally in targets:
+                ally.add_buff(30006, 1.0, dur)
+        elif et == 2012:  # Sister Unison EX gain multiplier (+v1/100 %, e.g. 5000 -> +50% Unison EX)
+            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
+            for ally in targets:
+                ally.add_buff(2012, val_scaled, max(1, dur))
+        elif et == 716:  # TargetExSkkillRelease (remove buff skill_type == v1)
+            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
+            for ally in targets:
+                if ef.v1 > 0:
+                    before_n = len(ally.buffs)
+                    ally.buffs = [b for b in ally.buffs if b.skill_type != ef.v1]
+                    if len(ally.buffs) != before_n:
+                        ally._stats_dirty = True
         elif (
             et in ATK_UP_TYPES
             or et in CRIT_RATE_TYPES
@@ -1095,11 +1276,18 @@ def _execute_ex_skill(
             if et == 706:  # NoteOperateCharaCount scales with party size
                 pull = abs(ef.v1) * max(1, len(alive_allies)) if ef.v1 != 0 else 5
             targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
+            # Post-return awakening triggers (e.g. 10010054 tgt=61) also pull the actor itself when ct_pos > 0
+            if is_sister_or_trigger and ef.target == 61 and actor.ct_pos > 0 and actor not in targets:
+                targets = [actor] + list(targets)
             for ally in targets:
-                if ally.slot != actor.slot:
+                if ally.slot != actor.slot or (is_sister_or_trigger and ally.ct_pos > 0):
                     ally.ct_pos = apply_pull_forward(ally.ct_pos, pull, ally.is_stun)
         elif et in EX_GAUGE_UP_TYPES:
-            ex_overflow += _add_player_ex(state, max(0, ef.v1))
+            if et == 718 and 0 < ef.v1 <= 10:  # AddSubExGauge (spec gauge increment)
+                if actor.spec_gauge_max > 0:
+                    actor.spec_gauge_now = min(actor.spec_gauge_max, actor.spec_gauge_now + ef.v1)
+            else:
+                ex_overflow += _add_player_ex(state, max(0, ef.v1))
         elif et in STUN_GAUGE_DOWN_TYPES:
             sub = max(1, ef.v1) if ef.v1 > 0 else 1
             for en in resolve_enemy_targets(ef.target, primary_target, alive_enemies):
@@ -1107,19 +1295,29 @@ def _execute_ex_skill(
 
     # Pass 2: Damage segments (multi-hit increments RUSH per hit!)
     total_dmg = 0
-    for ef in skill.effects:
+    for ef in resolved_effects:
         et = ef.effect_type
         if et in ATTACK_EFFECT_TYPES:
             hits = max(1, ef.v2) if et in MULTI_HIT_ATTACK_TYPES else 1
-            per_hit_pct = (float(ef.v1) / 100.0) if ef.v1 > 0 else 200.0
             targets = resolve_enemy_targets(ef.target, primary_target, alive_enemies)
+            actor_god = actor.has_god_attr()
+            transform_mult = 1.21 if actor.has_transform() else 1.0
             for en in targets:
-                compat = attribute_compatibility(actor.attr, en.attr, True)
+                compat = 1 if actor_god else attribute_compatibility(actor.attr, en.attr, True)
                 is_crit = actor.crit_rate_total() >= 50.0
                 for _ in range(hits):
                     rush_before = state.player_rush
                     state.player_rush += 1
                     state.max_rush = max(state.max_rush, state.player_rush)
+                    if et == 112:  # AttackRushRate: base v1 + v2 * min(100, rush)
+                        raw_pct = (float(ef.v1) + float(ef.v2) * min(100, rush_before)) / 100.0
+                    elif et == 119:  # AttackSkillCount: base v1 + v2 * min(2, ex_cast_count)
+                        raw_pct = (float(ef.v1) + float(ef.v2) * min(2, actor.ex_cast_count)) / 100.0
+                    else:
+                        raw_pct = (float(ef.v1) / 100.0) if ef.v1 > 0 else 200.0
+                    # Apply universal 801 skill-power multiplier (skip pre-scaled v3>=3 multi-hit variants)
+                    pow_mult = 1.0 if (et == 101 and ef.v3 >= 3) else eff_pow
+                    per_hit_pct = raw_pct * pow_mult * transform_mult
                     b = build_brackets(
                         skill_base_pct=per_hit_pct,
                         is_critical=is_crit,
@@ -1139,23 +1337,24 @@ def _execute_ex_skill(
                     dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
                     total_dmg += dmg
                     _apply_enemy_damage(state, dmg)
-                    seg_out.append(
-                        SimSegmentDetail(
-                            hit_kind="Skill",
-                            attacker_slot=actor.slot,
-                            attacker_name=actor.name,
-                            target_slot=en.slot,
-                            damage=dmg,
-                            rush=state.player_rush,
-                            target_stunned=en.is_stun,
-                            brackets=_brackets_dict(b),
+                    if seg_out is not None:
+                        seg_out.append(
+                            SimSegmentDetail(
+                                hit_kind="Skill",
+                                attacker_slot=actor.slot,
+                                attacker_name=actor.name,
+                                target_slot=en.slot,
+                                damage=dmg,
+                                rush=state.player_rush,
+                                target_stunned=en.is_stun,
+                                brackets=_brackets_dict(b),
+                            )
                         )
-                    )
                     if et == 107:  # StunAttack reduces stun stars per hit
                         _apply_stun_hit(state, en, max(1, ef.v2))
 
     # Pass 3: Knockback / Warp / Forced Move / Forced Stun (apply AFTER damage per TSK rules!)
-    for ef in skill.effects:
+    for ef in resolved_effects:
         et = ef.effect_type
         if et in KNOCKBACK_TYPES:
             kb_base = ef.v1 if ef.v1 > 0 else 5
@@ -1174,12 +1373,17 @@ def _execute_ex_skill(
             elif ef.v1 > 0:
                 for en in resolve_enemy_targets(ef.target, primary_target, alive_enemies):
                     en.ct_pos = clamp_ct(ef.v1)
-        elif et == 405:  # ForceStun (applies AFTER trigger skill damage)
+        elif et == 405:  # ForceStun (applies AFTER trigger skill damage; refreshes stun_wt if already stunned)
             for en in resolve_enemy_targets(ef.target, primary_target, alive_enemies):
                 if not en.is_stun:
                     en.is_stun = True
                     en.stun_wt = compute_stun_duration_ct(en.is_boss, en.stun_count)
                     en.stun_count += 1
+                else:
+                    en.stun_wt = max(en.stun_wt, compute_stun_duration_ct(en.is_boss, max(0, en.stun_count - 1)))
+
+    if not is_sister_or_trigger:
+        actor.ex_cast_count += 1
 
     return total_dmg, ex_overflow
 
@@ -1190,6 +1394,7 @@ def apply_player_decision(
     recorded_base_cts: Optional[List[int]] = None,
     base_ct_mode: str = "avg",
     recorded_return_cts: Optional[List[int]] = None,
+    record_details: bool = True,
 ) -> BattleState:
     """Execute one player decision at the current 0 CT arrival on a cloned or live BattleState."""
     arrived = state.arrived_allies()
@@ -1206,11 +1411,15 @@ def apply_player_decision(
     ex_before = state.player_ex
     step_ex_overflow = 0
     turn_dmg = 0
-    segs: List[SimSegmentDetail] = []
-    buffs_snapshot = {
-        u.slot: [(b.skill_type, b.value, b.rem_ct) for b in u.buffs]
-        for u in arrived
-    }
+    segs: Optional[List[SimSegmentDetail]] = [] if record_details else None
+    buffs_snapshot = (
+        {
+            u.slot: [(b.skill_type, b.value, b.rem_ct) for b in u.buffs]
+            for u in arrived
+        }
+        if record_details
+        else {}
+    )
 
     if decision.kind == "UNISON_WAIT":
         wait_start_ct = state.ct
@@ -1298,10 +1507,65 @@ def apply_player_decision(
     ordered = sorted(arrived, key=lambda u: (0 if u.slot == decision.leader_slot else 1, u.slot))
     leader = ordered[0]
     is_unison = len(ordered) >= 2
+    ex_casts_in_turn = 0
+    ex2_casts_in_turn = 0
+    just_reset_spec = set()
+
+    # Pre-turn recorded Sister activations (when replaying exact log)
+    sis_fired_in_turn = 0
+    if decision.sister_triggers and state.sisters:
+        # Advance sister gauges proportionally; prefer distinct sisters when multiple triggers occur in one turn
+        for sis in state.sisters:
+            sis.gauge_now += 35 * len(ordered)
+        used_this_turn = set()
+        for s_slot in decision.sister_triggers:
+            sis = None
+            if (
+                0 <= s_slot < len(state.sisters)
+                and s_slot not in used_this_turn
+                and state.sisters[s_slot].gauge_now >= 40
+            ):
+                sis = state.sisters[s_slot]
+            else:
+                avail = [s for s in state.sisters if s.slot not in used_this_turn] or state.sisters
+                sis = max(avail, key=lambda s: (s.gauge_now, -s.uses, -s.slot))
+            if sis is not None and sis.skills:
+                used_this_turn.add(sis.slot)
+                sis.gauge_now = max(0, sis.gauge_now - max(1, sis.gauge_max))
+                sis.uses += 1
+                sis_fired_in_turn += 1
+                sis_sk = SimSkill(
+                    skill_id=sis.skills[0].skill_id,
+                    name=sis.skills[0].name,
+                    cost_ex=0,
+                    effects=sis.skills[0].effects,
+                )
+                s_dmg, s_ovf = _execute_ex_skill(state, leader, sis_sk, target, ordered, segs, is_sister_or_trigger=True)
+                turn_dmg += s_dmg
+                step_ex_overflow += s_ovf
+    elif state.sisters and decision.logged_actors:
+        for sis in state.sisters:
+            sis.gauge_now += 35 * len(ordered)
+    elif state.sisters and ordered:
+        # Beam Search / forward sim: fire any already-ready Sister BEFORE EX skills (matches real game timing!)
+        for sis in state.sisters:
+            if sis.gauge_max > 0 and sis.gauge_now >= sis.gauge_max and sis.skills:
+                sis.gauge_now -= sis.gauge_max
+                sis.uses += 1
+                sis_fired_in_turn += 1
+                sis_sk = SimSkill(
+                    skill_id=sis.skills[0].skill_id,
+                    name=sis.skills[0].name,
+                    cost_ex=0,
+                    effects=sis.skills[0].effects,
+                )
+                s_dmg, s_ovf = _execute_ex_skill(state, leader, sis_sk, target, ordered, segs, is_sister_or_trigger=True)
+                turn_dmg += s_dmg
+                step_ex_overflow += s_ovf
 
     for actor in ordered:
         # 1. Normal attack first
-        compat = attribute_compatibility(actor.attr, target.attr, True)
+        compat = 1 if actor.has_god_attr() else attribute_compatibility(actor.attr, target.attr, True)
         rush_before = state.player_rush
         state.player_rush += 1
         state.max_rush = max(state.max_rush, state.player_rush)
@@ -1325,18 +1589,19 @@ def apply_player_decision(
         norm_dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
         turn_dmg += norm_dmg
         _apply_enemy_damage(state, norm_dmg)
-        segs.append(
-            SimSegmentDetail(
-                hit_kind="Normal",
-                attacker_slot=actor.slot,
-                attacker_name=actor.name,
-                target_slot=target.slot,
-                damage=norm_dmg,
-                rush=state.player_rush,
-                target_stunned=target.is_stun,
-                brackets=_brackets_dict(b),
+        if segs is not None:
+            segs.append(
+                SimSegmentDetail(
+                    hit_kind="Normal",
+                    attacker_slot=actor.slot,
+                    attacker_name=actor.name,
+                    target_slot=target.slot,
+                    damage=norm_dmg,
+                    rush=state.player_rush,
+                    target_stunned=target.is_stun,
+                    brackets=_brackets_dict(b),
+                )
             )
-        )
 
         # Mid-Unison stun break: normal attack reduces stun (-1*, DEF -2*) so subsequent actors/EX/Unison hit stunned!
         _apply_stun_hit(state, target, 2 if actor.role == 4 else 1)
@@ -1366,6 +1631,14 @@ def apply_player_decision(
                 elif len(act_skills) >= 1:
                     chosen_skill = act_skills[0]
             if chosen_skill is not None:
+                is_spec_cast = chosen_skill in actor.specific_skills
+                # If a specific/awakening EX is fired in replay before gauge crossed spec_max, fire entry triggers first
+                if is_spec_cast and not actor.is_awakening and actor.awakening_triggers:
+                    for trig in actor.awakening_triggers:
+                        trig_sk = SimSkill(skill_id=trig.skill_id, name=trig.name, cost_ex=0, effects=trig.effects)
+                        t_dmg, t_ovf = _execute_ex_skill(state, actor, trig_sk, target, ordered, segs, is_sister_or_trigger=True)
+                        turn_dmg += t_dmg
+                        step_ex_overflow += t_ovf
                 eff_cost = int(rec_cost) if rec_cost is not None and rec_cost >= 0 else chosen_skill.cost_ex
                 if state.player_ex >= eff_cost:
                     if eff_cost != chosen_skill.cost_ex:
@@ -1374,19 +1647,26 @@ def apply_player_decision(
                             name=chosen_skill.name,
                             cost_ex=eff_cost,
                             cool_time=chosen_skill.cool_time,
+                            lv=chosen_skill.lv,
+                            skill_data_type=chosen_skill.skill_data_type,
                             effects=chosen_skill.effects,
                         )
                     ex_dmg, ovf = _execute_ex_skill(state, actor, chosen_skill, target, ordered, segs)
                     turn_dmg += ex_dmg
                     step_ex_overflow += ovf
-                    # After firing a Specific/OverWrite skill, exit awakening form if no persistent trigger
-                    if actor.is_awakening and chosen_skill in actor.specific_skills:
+                    ex_casts_in_turn += 1
+                    if ex_choice == 2:
+                        ex2_casts_in_turn += 1
+                    # After firing a Specific/OverWrite skill, exit awakening form and reset spec gauge
+                    if is_spec_cast:
                         actor.is_awakening = False
+                        actor.spec_gauge_now = 0
+                        just_reset_spec.add(actor.slot)
 
         actor.is_charge = False
 
-    # 2b. Generic Sister gauge accumulation & active skill trigger (team-agnostic)
-    if state.sisters and ordered:
+    # 2b. Generic Sister gauge accumulation & active skill trigger (only when not replaying explicit sister_triggers)
+    if state.sisters and ordered and not decision.sister_triggers and not decision.logged_actors:
         gauge_gain = 35 * len(ordered)
         for sis in state.sisters:
             sis.gauge_now += gauge_gain
@@ -1399,19 +1679,27 @@ def apply_player_decision(
                     cost_ex=0,
                     effects=sis.skills[0].effects,
                 )
-                s_dmg, s_ovf = _execute_ex_skill(state, leader, sis_sk, target, ordered, segs)
+                s_dmg, s_ovf = _execute_ex_skill(state, leader, sis_sk, target, ordered, segs, is_sister_or_trigger=True)
                 turn_dmg += s_dmg
                 step_ex_overflow += s_ovf
 
     # 3. Unison Attack if 2+ allies acted together
     if is_unison:
         uni_count = len(ordered)
-        step_ex_overflow += _add_player_ex(state, compute_unison_ex_gain(uni_count))
+        uni_ex_bonus_pct = 0.0
+        for u in ordered:
+            for b in u.buffs:
+                if b.skill_type == 2012 and b.value > uni_ex_bonus_pct:
+                    uni_ex_bonus_pct = b.value
+        base_uni_ex = compute_unison_ex_gain(uni_count)
+        total_uni_ex = int(round(base_uni_ex * (1.0 + uni_ex_bonus_pct / 100.0)))
+        step_ex_overflow += _add_player_ex(state, total_uni_ex)
         alive_e = state.alive_enemies()
         party_atk = sum(u.battle_atk() for u in ordered)
         per_e_atk = (party_atk * unison_party_mod(uni_count)) / max(1, len(alive_e))
+        leader_god = leader.has_god_attr()
         for en in alive_e:
-            compat = attribute_compatibility(leader.attr, en.attr, True)
+            compat = 1 if leader_god else attribute_compatibility(leader.attr, en.attr, True)
             rush_before = state.player_rush
             state.player_rush += 1
             state.max_rush = max(state.max_rush, state.player_rush)
@@ -1434,25 +1722,28 @@ def apply_player_decision(
             uni_dmg = compute_damage(per_e_atk, b, EXPECTED_ROLL)
             turn_dmg += uni_dmg
             _apply_enemy_damage(state, uni_dmg)
-            segs.append(
-                SimSegmentDetail(
-                    hit_kind="Unison",
-                    attacker_slot=leader.slot,
-                    attacker_name=leader.name,
-                    target_slot=en.slot,
-                    damage=uni_dmg,
-                    rush=state.player_rush,
-                    target_stunned=en.is_stun,
-                    brackets=_brackets_dict(b),
+            if segs is not None:
+                segs.append(
+                    SimSegmentDetail(
+                        hit_kind="Unison",
+                        attacker_slot=leader.slot,
+                        attacker_name=leader.name,
+                        target_slot=en.slot,
+                        damage=uni_dmg,
+                        rush=state.player_rush,
+                        target_stunned=en.is_stun,
+                        brackets=_brackets_dict(b),
+                    )
                 )
-            )
             _apply_stun_hit(state, en, uni_count - 1)
             ukb = compute_unison_knockback(uni_count, compat, en.weight, en.weight_mod_pct(), len(alive_e))
             en.ct_pos = clamp_ct(en.ct_pos + ukb)
 
-    # 4. Return CT for all acted allies (per-actor recorded return_ct takes precedence when replaying)
+    # 4. Return CT for all acted allies (per-actor recorded return_ct takes precedence when replaying;
+    # 376 MoveBackTargetFix overrides computed return_ct during Beam Search / forward simulation)
     ret_map = {}
     for actor in ordered:
+        fix_ct = actor.consume_return_ct_fix()
         if actor.slot in decision.recorded_return_cts:
             actor.ct_pos = clamp_ct(decision.recorded_return_cts[actor.slot])
             if recorded_return_cts and state.return_ct_cursor < len(recorded_return_cts):
@@ -1464,10 +1755,35 @@ def apply_player_decision(
             state.return_ct_cursor += 1
             if recorded_base_cts and state.rng_cursor < len(recorded_base_cts):
                 state.rng_cursor += 1
+        elif fix_ct is not None:
+            actor.ct_pos = clamp_ct(fix_ct)
         else:
             base_ct, state.rng_cursor = sample_base_ct(actor, recorded_base_cts, state.rng_cursor, base_ct_mode)
             actor.ct_pos = compute_return_ct(base_ct, actor.ct_reduction_pct())
         ret_map[actor.slot] = actor.ct_pos
+
+    # 5. Generic spec_gauge accumulation & post-return awakening entry triggers (sk_type == 8, lv == 1)
+    acted_slots = {u.slot for u in ordered}
+    for u in state.allies:
+        if u.dead or u.spec_gauge_max <= 0 or u.is_awakening or u.slot in just_reset_spec:
+            continue
+        if u.spec_gauge_max <= 5:
+            gain = 1 if u.slot in acted_slots else 0
+        else:
+            # Party-action gauge (e.g. spec_max=10 or 15): actors + (ex_casts - 1) + sister-2EX bonus, capped at 5
+            base_g = len(ordered) + max(0, ex_casts_in_turn - 1)
+            if sis_fired_in_turn > 0 and len(ordered) <= 2 and ex2_casts_in_turn >= 2:
+                base_g += 1
+            gain = min(5, base_g) if ordered else 0
+        if gain > 0:
+            u.spec_gauge_now = min(u.spec_gauge_max, u.spec_gauge_now + gain)
+        if u.spec_gauge_now >= u.spec_gauge_max:
+            u.is_awakening = True
+            for trig in u.awakening_triggers:
+                trig_sk = SimSkill(skill_id=trig.skill_id, name=trig.name, cost_ex=0, effects=trig.effects)
+                t_dmg, t_ovf = _execute_ex_skill(state, u, trig_sk, target, ordered, segs, is_sister_or_trigger=True)
+                turn_dmg += t_dmg
+                step_ex_overflow += t_ovf
 
     if turn_dmg > state.max_turn_damage:
         state.max_turn_damage = turn_dmg
@@ -1489,7 +1805,7 @@ def apply_player_decision(
             actor_slots=[u.slot for u in ordered],
             return_cts=ret_map,
             active_buffs_summary=buffs_snapshot,
-            segments=segs,
+            segments=segs if segs is not None else [],
         )
     )
     return state
@@ -1555,6 +1871,8 @@ def _to_sim_skill(sk, overrides: Dict[int, dict]) -> SimSkill:
         name=sk.name,
         cost_ex=sk.cost_ex,
         cool_time=sk.cool_time,
+        lv=getattr(sk, "lv", 1),
+        skill_data_type=getattr(sk, "skill_data_type", 0),
         effects=[
             SimEffect(
                 effect_type=ef.effect_type,
@@ -1565,6 +1883,10 @@ def _to_sim_skill(sk, overrides: Dict[int, dict]) -> SimSkill:
                 target=ef.target,
                 target_val=ef.target_val,
                 target_val2=ef.target_val2,
+                apply_type=getattr(ef, "apply_type", 0),
+                apply_v1=getattr(ef, "apply_v1", 0),
+                apply_v2=getattr(ef, "apply_v2", 0),
+                apply_v3=getattr(ef, "apply_v3", 0),
             )
             for ef in sk.effects
         ],
@@ -1572,12 +1894,27 @@ def _to_sim_skill(sk, overrides: Dict[int, dict]) -> SimSkill:
 
 
 def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
-    # Generically split base EX1/EX2 and any Specific/OverWrite EX skills (works for ANY unit!)
+    # Generically split base EX1/EX2 (sk_type==1 or fallback), Specific/OverWrite EX (sk_type==8, lv>1),
+    # and auto-triggered Awakening entry sub-skills (sk_type==8, lv==1) — 100% team-agnostic!
     base_skills: List[SimSkill] = []
     spec_skills: List[SimSkill] = []
+    awak_triggers: List[SimSkill] = []
     for idx, sk in enumerate(lu.active_skills):
         ss = _to_sim_skill(sk, overrides)
-        if idx < 2 and getattr(sk, "special_skill_id", 0) == 0:
+        sk_t = getattr(sk, "skill_data_type", 0)
+        spec_id = getattr(sk, "special_skill_id", 0)
+        sk_lv = getattr(sk, "lv", 1)
+        if sk_t == 8:
+            if sk_lv <= 1:
+                # 716-only sub-skills (TargetExSkkillRelease) are awakening-exit cleanups, not entry triggers
+                if ss.effects and all(ef.effect_type == 716 for ef in ss.effects):
+                    continue
+                awak_triggers.append(ss)
+            else:
+                spec_skills.append(ss)
+        elif sk_t == 1:
+            base_skills.append(ss)
+        elif idx < 2 and spec_id <= 0:
             base_skills.append(ss)
         else:
             spec_skills.append(ss)
@@ -1586,6 +1923,8 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
         getattr(lu, "initial_buffs", []),
         getattr(lu, "damage_cuts", None),
     )
+    sg_now = int(getattr(lu, "spec_gauge_now", 0) or 0)
+    sg_max = int(getattr(lu, "spec_gauge_max", 0) or 0)
     return SimUnit(
         slot=lu.slot,
         is_player=lu.is_player,
@@ -1606,9 +1945,15 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
         fastest_ct_lock=lu.fastest_ct_lock,
         passive_adv_dmg_pct=lu.passive_adv_dmg_pct,
         passive_stun_dmg_pct=lu.passive_stun_dmg_pct,
+        skill_power_mult=float(getattr(lu, "skill_power_mult", 1.0) or 1.0),
+        is_awakening=(sg_max > 0 and sg_now >= sg_max),
+        spec_gauge_now=sg_now,
+        spec_gauge_max=sg_max,
+        stack_level=int(getattr(lu, "explosion_lv", 0) or 0),
         sub_races=list(getattr(lu, "sub_races", [])),
         skills=base_skills,
         specific_skills=spec_skills,
+        awakening_triggers=awak_triggers,
         buffs=timed_b,
         static_passives=static_p,
     )
