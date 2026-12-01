@@ -35,6 +35,17 @@ def _find_latest_log() -> str | None:
     if not files:
         return None
     files.sort(key=os.path.getmtime, reverse=True)
+    # Prefer the most recent valid played battle (skip 0-damage instant RETRY logs)
+    tools_dir = os.path.dirname(os.path.abspath(__file__))
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    try:
+        from report_hub import _parse_log_metadata
+        for f in files:
+            if _parse_log_metadata(f) is not None:
+                return f
+    except Exception:
+        pass
     return files[0]
 
 
