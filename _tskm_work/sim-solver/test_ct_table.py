@@ -379,6 +379,57 @@ class CtTableTests(unittest.TestCase):
             self.assertGreaterEqual(len(parsed), 2)
             self.assertEqual(parsed[0][0], "Wave")
 
+    def test_ai_plan_adjustment_and_side_by_side_sync(self):
+        import json
+        from plan_adjuster import apply_plan_adjustments
+
+        init = _make_mini_battle_state()
+        actual_decs = [
+            ActionDecision(ct=0, kind="ATTACK", leader_slot=0, target_slot=0, ex_choices={0: 0, 1: 0}),
+            ActionDecision(ct=3, kind="ATTACK", leader_slot=2, target_slot=0, ex_choices={2: 0}),
+        ]
+        beam_res = run_beam_search(init, objective="total_war", beam_width=8, max_decisions=6)
+        plan_spec = {
+            "base": "actual",
+            "author": "AI Analyst",
+            "title": "测试AI调优",
+            "summary": "改由暗主C做队长并释放EX2",
+            "edits": [
+                {"step": 1, "ct": 0, "leader_slot": 1, "ex_choices": {"1": 2}, "reason": "火/暗主C切队长并开EX2"}
+            ],
+        }
+        adj_state, meta = apply_plan_adjustments(plan_spec, init, actual_decs, beam_res.best_state)
+        self.assertTrue(meta["applied"])
+        self.assertEqual(meta["adjusted_cts"], [0])
+        self.assertEqual(adj_state.history[0].decision.leader_slot, 1)
+        self.assertEqual(adj_state.history[0].decision.ex_choices.get(1), 2)
+
+        # End-to-end --plan on golden fixture + HTML side-by-side sync & AI banner
+        golden = os.path.normpath(os.path.join(SOLVER_DIR, "..", "tests", "fixtures", "golden_multiwave_strict.jsonl"))
+        with tempfile.TemporaryDirectory() as td:
+            plan_file = os.path.join(td, "custom_plan.json")
+            with open(plan_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "base": "beam",
+                        "author": "AI Analyst",
+                        "title": "Golden AI 调优",
+                        "summary": "保留主轴并补充说明",
+                        "edits": [{"step": 1, "reason": "首拍确认"}],
+                    },
+                    fh,
+                    ensure_ascii=False,
+                )
+            rep = analyze_battle_file(golden, objective="total_war", beam_width=8, plan_path=plan_file)
+            self.assertIsNotNone(rep.get("plan_adjustment"))
+            self.assertTrue(rep["plan_adjustment"]["applied"])
+            md = render_markdown_report(rep)
+            self.assertIn("AI 调优最终版", md)
+            html_out = render_html_report(rep)
+            self.assertIn("syncSideBySideRowHeights", html_out)
+            self.assertIn("ai-plan-box", html_out)
+            self.assertIn("Golden AI 调优", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

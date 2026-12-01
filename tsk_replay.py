@@ -54,6 +54,8 @@ def main() -> int:
     ap.add_argument("--mode", choices=["greedy", "safe"], default="greedy", help="greedy=max score, safe=robust P10 floor")
     ap.add_argument("--pin-until-ct", type=int, default=0, help="Lock actual decisions up to CT N, optimize after CT N")
     ap.add_argument("--force-min-ct", action="store_true", help="What-If: assume all allies roll minCT (100%% fastest-CT lock)")
+    ap.add_argument("--plan", default="", help="Optional AI/analyst adjustment plan JSON path")
+    ap.add_argument("--no-plan", action="store_true", help="Ignore auto-discovered plans/<battle_ref>_plan.json")
     args = ap.parse_args()
 
     if args.list:
@@ -92,6 +94,8 @@ def main() -> int:
         pin_until_ct=args.pin_until_ct,
         force_min_ct=args.force_min_ct,
         mode=args.mode,
+        plan_path=args.plan,
+        auto_plan=not args.no_plan,
     )
 
     stem = os.path.splitext(os.path.basename(path))[0]

@@ -904,10 +904,11 @@ def build_optimal_ct_table(
                         akind = "EX2" if eu.get("ex_index") == 2 else "EX1"
                         sname = str(eu.get("skill_name") or "")
                         is_awake = bool(eu.get("is_awakening_skill", False))
-                    elif ex_choice in (1, 2):
+                    elif ex_choice in (1, 2) and not s.unit_states_before:
+                        # Fallback only when StepLog was produced with record_details=False
                         akind = f"EX{ex_choice}"
                         sname = str(dec.ex_skill_names.get(sl, "") or "")
-                        is_awake = bool(ub.get("is_awakening", False) and ex_choice == 2)
+                        is_awake = False
                     else:
                         akind = "NORMAL"
                         sname = ""

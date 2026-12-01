@@ -151,15 +151,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
   /* Dual CT Table Grid */
   .dual-tables { display: grid; grid-template-columns: 1fr; gap: 14px; }
-  .dual-tables.side-by-side { grid-template-columns: 1fr 1fr; align-items: start; }
+  .dual-tables.side-by-side { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: stretch; }
   @media (max-width: 1180px) { .dual-tables.side-by-side { grid-template-columns: 1fr; } }
   .ct-panel {
     background: #0a0e14; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
-    overflow-x: auto;
+    display: flex; flex-direction: column; height: 100%; min-width: 0;
   }
+  .ct-tbl-scroll { flex: 1 1 auto; overflow-x: auto; scrollbar-gutter: stable; }
   .ct-panel-hdr {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px;
-    margin-bottom: 8px;
+    margin-bottom: 8px; flex: 0 0 auto;
   }
   .ct-panel-hdr h3 { margin: 0; font-size: 14px; }
   .ct-panel-hdr.act h3 { color: var(--blue); }
@@ -179,6 +180,21 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   table.ct-tbl tbody tr.beat-row.selected-row { background: rgba(242, 204, 96, 0.15); outline: 1px solid var(--gold); }
   table.ct-tbl tbody tr.beat-row.first-div-row {
     background: rgba(210, 153, 34, 0.18); box-shadow: inset 3px 0 0 var(--gold);
+  }
+  table.ct-tbl tbody tr.beat-row.ai-adj-row {
+    background: rgba(188, 140, 255, 0.12); box-shadow: inset 3px 0 0 var(--purple);
+  }
+  table.ct-tbl tbody tr.pad-row td {
+    border-bottom: 1px dashed #1b2028; color: #30363d; text-align: center; font-size: 11px; padding: 0 7px;
+  }
+  .ai-plan-banner {
+    background: rgba(188, 140, 255, 0.10); border: 1px solid rgba(188, 140, 255, 0.55); border-radius: 10px;
+    padding: 12px 15px; margin-bottom: 14px; font-size: 13px;
+  }
+  .ai-plan-banner h3 { margin: 0 0 6px 0; font-size: 14px; color: var(--purple); }
+  .ai-tag {
+    display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 700;
+    background: rgba(188, 140, 255, 0.22); color: var(--purple); margin-left: 3px;
   }
   table.ct-tbl tbody tr.wave-sep td {
     background: #161b22; color: var(--gold); font-weight: 700; text-align: center; padding: 5px;
@@ -274,6 +290,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
   <!-- TAB 1: WP-5 Dual Per-CT Tables -->
   <div class="tab-pane active" id="pane-ct-tables">
+    <div id="ai-plan-box"></div>
     <div class="summary-grid" id="ct-summary-grid"></div>
 
     <section>
@@ -296,19 +313,19 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
       <pre class="compact-pre" id="compact-opt-pre"></pre>
 
       <div class="dual-tables" id="dual-tables-wrap">
-        <div class="ct-panel">
-          <div class="ct-panel-hdr act">
+        <div class="ct-panel" id="panel-actual">
+          <div class="ct-panel-hdr act" id="hdr-actual">
             <h3>表 A：我方 5 角色逐 CT 实战操作表（Actual）</h3>
             <div class="ct-sub" id="tbl-actual-sub"></div>
           </div>
-          <div id="tbl-actual-box"></div>
+          <div class="ct-tbl-scroll" id="tbl-actual-box"></div>
         </div>
-        <div class="ct-panel">
-          <div class="ct-panel-hdr opt">
-            <h3>表 B：我方 5 角色逐 CT 最优建议表（Optimal）</h3>
+        <div class="ct-panel" id="panel-optimal">
+          <div class="ct-panel-hdr opt" id="hdr-optimal">
+            <h3 id="tbl-optimal-title">表 B：我方 5 角色逐 CT 最优建议表（Optimal）</h3>
             <div class="ct-sub" id="tbl-optimal-sub"></div>
           </div>
-          <div id="tbl-optimal-box"></div>
+          <div class="ct-tbl-scroll" id="tbl-optimal-box"></div>
         </div>
       </div>
 
@@ -490,6 +507,25 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   const firstDiv = ctTables.first_divergence || null;
   const minEdits = ctTables.minimal_edits || [];
   const maxCt = Number(ctTables.max_ct || 30);
+  const planAdj = data.plan_adjustment || null;
+  const aiAdjCtSet = new Set((planAdj && planAdj.adjusted_cts) ? planAdj.adjusted_cts : []);
+  const aiReasonsByCt = (planAdj && planAdj.reasons_by_ct) ? planAdj.reasons_by_ct : {};
+
+  if (planAdj && planAdj.applied) {
+    document.getElementById("tbl-optimal-title").textContent =
+      `表 B：我方 5 角色逐 CT 最优建议表（🤖 AI 调优最终版）`;
+    const bm = planAdj.beam_baseline || {};
+    const ar = planAdj.adjusted_result || {};
+    const editsList = (planAdj.edits_applied || []).map(ea =>
+      `<div style="font-size:12px;margin-top:3px;"><span class="ai-tag">CT ${ea.ct}</span> ${esc(ea.reason)}</div>`
+    ).join("");
+    document.getElementById("ai-plan-box").innerHTML =
+      `<div class="ai-plan-banner">` +
+      `<h3>🤖 AI 分析调优方案：${esc(planAdj.title || 'AI 调优轴')}</h3>` +
+      `<div style="margin-bottom:6px;">${esc(planAdj.summary || '')}</div>` +
+      `<div style="font-size:12px;color:var(--muted);margin-bottom:6px;">三轨引擎实测对比：实战 <strong>${fmtShort(act.total_damage)}</strong> (峰值 ${fmtShort(act.max_turn_damage)}, ${fmt(Math.round(act.total_war_score||0))}分) → 算法基线 <strong>${fmtShort(bm.total_damage)}</strong> (峰值 ${fmtShort(bm.max_turn_damage)}, ${fmt(Math.round(bm.total_war_score||0))}分) → <strong style="color:var(--green);">AI 调优版 ${fmtShort(ar.total_damage)} (峰值 ${fmtShort(ar.max_turn_damage)}, ${fmt(Math.round(ar.total_war_score||0))}分)</strong></div>` +
+      editsList + `</div>`;
+  }
 
   // Summary grid (First Divergence + Minimal Edits Top-3)
   let divHtml = `<div class="card-box"><h3>📍 首个分叉拍 (First Divergence)</h3>`;
@@ -611,13 +647,18 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
       const tr = document.createElement("tr");
       const isFirstDiv = (firstDivCt !== null && r.ct === firstDivCt);
-      tr.className = "beat-row" + (isFirstDiv ? " first-div-row" : "");
+      const isAiAdj = (!isActual && aiAdjCtSet.has(r.ct));
+      tr.className = "beat-row" + (isAiAdj ? " ai-adj-row" : (isFirstDiv ? " first-div-row" : ""));
+      if (isAiAdj && aiReasonsByCt[String(r.ct)]) {
+        tr.title = "AI调优: " + aiReasonsByCt[String(r.ct)].join("；");
+      }
 
       const mList = isActual ? (mistakeByCt[r.ct] || []) : [];
       const mCats = [...new Set(mList.map(m => m.category))];
       const mHtml = mCats.length ? `<br/>` + mCats.map(c => `<span class="mtag">${esc(c)}</span>`).join(" ") : "";
+      const aiHtml = isAiAdj ? `<span class="ai-tag">🤖调优</span>` : "";
 
-      const ctCell = `<td class="num"><strong>${esc(r.ct_label)}</strong>${isFirstDiv ? '<span class="div-tag">首分叉</span>' : ''}${mHtml}</td>`;
+      const ctCell = `<td class="num"><strong>${esc(r.ct_label)}</strong>${isFirstDiv ? '<span class="div-tag">首分叉</span>' : ''}${aiHtml}${mHtml}</td>`;
       const uCells = unitNames.map((_, idx) => {
         const c = (r.cells && r.cells[idx]) ? r.cells[idx] : { acted: false, display: "—" };
         return `<td>${renderCellHtml(c, !isActual)}</td>`;
@@ -648,10 +689,83 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     el.appendChild(table);
   }
 
+  const wrapEl = document.getElementById("dual-tables-wrap");
+  const btnStack = document.getElementById("btn-layout-stack");
+  const btnSide = document.getElementById("btn-layout-side");
+
+  function syncSideBySideRowHeights() {
+    const hdrA = document.getElementById("hdr-actual");
+    const hdrB = document.getElementById("hdr-optimal");
+    const tblA = document.querySelector("#tbl-actual-box table.ct-tbl");
+    const tblB = document.querySelector("#tbl-optimal-box table.ct-tbl");
+    if (hdrA) hdrA.style.minHeight = "";
+    if (hdrB) hdrB.style.minHeight = "";
+    [tblA, tblB].forEach(tbl => {
+      if (!tbl) return;
+      tbl.querySelectorAll("tr.pad-row").forEach(r => r.remove());
+      tbl.querySelectorAll("tr").forEach(r => { r.style.height = ""; });
+    });
+    if (!tblA || !tblB || !wrapEl.classList.contains("side-by-side")) return;
+    const panelA = document.getElementById("panel-actual");
+    const panelB = document.getElementById("panel-optimal");
+    if (!panelA || !panelB) return;
+    // Only sync when panels are actually laid out side-by-side (not wrapped on narrow screens)
+    if (Math.abs(panelA.getBoundingClientRect().top - panelB.getBoundingClientRect().top) > 20) return;
+
+    if (hdrA && hdrB) {
+      const maxHdr = Math.ceil(Math.max(hdrA.getBoundingClientRect().height, hdrB.getBoundingClientRect().height));
+      hdrA.style.minHeight = maxHdr + "px";
+      hdrB.style.minHeight = maxHdr + "px";
+    }
+    const thA = tblA.querySelector("thead tr");
+    const thB = tblB.querySelector("thead tr");
+    if (thA && thB) {
+      const maxTh = Math.ceil(Math.max(thA.getBoundingClientRect().height, thB.getBoundingClientRect().height));
+      thA.style.height = maxTh + "px";
+      thB.style.height = maxTh + "px";
+    }
+    const bodyA = tblA.querySelector("tbody");
+    const bodyB = tblB.querySelector("tbody");
+    if (!bodyA || !bodyB) return;
+    const rowsA = Array.from(bodyA.children);
+    const rowsB = Array.from(bodyB.children);
+    const common = Math.min(rowsA.length, rowsB.length);
+    for (let i = 0; i < common; i++) {
+      const maxH = Math.ceil(Math.max(rowsA[i].getBoundingClientRect().height, rowsB[i].getBoundingClientRect().height));
+      rowsA[i].style.height = maxH + "px";
+      rowsB[i].style.height = maxH + "px";
+    }
+    const colCount = unitNames.length + 6;
+    if (rowsA.length < rowsB.length) {
+      for (let i = rowsA.length; i < rowsB.length; i++) {
+        const h = Math.ceil(rowsB[i].getBoundingClientRect().height);
+        const pad = document.createElement("tr");
+        pad.className = "pad-row";
+        pad.style.height = h + "px";
+        pad.innerHTML = `<td colspan="${colCount}">—</td>`;
+        bodyA.appendChild(pad);
+      }
+    } else if (rowsB.length < rowsA.length) {
+      for (let i = rowsB.length; i < rowsA.length; i++) {
+        const h = Math.ceil(rowsA[i].getBoundingClientRect().height);
+        const pad = document.createElement("tr");
+        pad.className = "pad-row";
+        pad.style.height = h + "px";
+        pad.innerHTML = `<td colspan="${colCount}">—</td>`;
+        bodyB.appendChild(pad);
+      }
+    }
+  }
+
+  function scheduleSyncHeights() {
+    requestAnimationFrame(() => requestAnimationFrame(syncSideBySideRowHeights));
+  }
+
   function redrawBothTables() {
     const expand = document.getElementById("chk-expand-empty").checked;
     renderCtTable("tbl-actual-box", actualRows, "表 A · 实战", true, expand);
-    renderCtTable("tbl-optimal-box", optimalRows, "表 B · 最优", false, expand);
+    renderCtTable("tbl-optimal-box", optimalRows, planAdj && planAdj.applied ? "表 B · AI调优" : "表 B · 最优", false, expand);
+    scheduleSyncHeights();
   }
   redrawBothTables();
   if (actualRows.length) {
@@ -659,20 +773,21 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   }
 
   // Toolbar interactions
-  const wrapEl = document.getElementById("dual-tables-wrap");
-  const btnStack = document.getElementById("btn-layout-stack");
-  const btnSide = document.getElementById("btn-layout-side");
   btnStack.addEventListener("click", () => {
     wrapEl.classList.remove("side-by-side");
     btnStack.classList.add("active");
     btnSide.classList.remove("active");
+    scheduleSyncHeights();
   });
   btnSide.addEventListener("click", () => {
     wrapEl.classList.add("side-by-side");
     btnSide.classList.add("active");
     btnStack.classList.remove("active");
+    scheduleSyncHeights();
   });
   document.getElementById("chk-expand-empty").addEventListener("change", redrawBothTables);
+  window.addEventListener("resize", scheduleSyncHeights);
+  document.querySelectorAll(".tab-btn").forEach(b => b.addEventListener("click", scheduleSyncHeights));
 
   const compactPre = document.getElementById("compact-opt-pre");
   compactPre.textContent = ctTables.compact_optimal_text || "";

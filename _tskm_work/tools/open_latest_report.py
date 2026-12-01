@@ -19,6 +19,7 @@ import webbrowser
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 LOGS_DIR = os.path.join(ROOT, "BepInEx", "plugins", "TskAnalyzer", "logs")
 REPORTS_DIR = os.path.join(ROOT, "BepInEx", "plugins", "TskAnalyzer", "reports")
+PLANS_DIR = os.path.join(ROOT, "BepInEx", "plugins", "TskAnalyzer", "plans")
 TSK_REPLAY = os.path.join(ROOT, "tsk_replay.py")
 SOLVER_DIR = os.path.join(ROOT, "_tskm_work", "sim-solver")
 
@@ -73,11 +74,13 @@ def main() -> int:
 
     stem = os.path.splitext(os.path.basename(latest_log))[0]
     html_path = os.path.join(REPORTS_DIR, f"{stem}_{args.objective}.html")
+    plan_path = os.path.join(PLANS_DIR, f"{stem}_plan.json")
 
     need_run = args.force or (not os.path.isfile(html_path))
     if not need_run:
         html_mtime = os.path.getmtime(html_path)
-        if html_mtime < os.path.getmtime(latest_log) or html_mtime < _latest_code_mtime():
+        plan_mtime = os.path.getmtime(plan_path) if os.path.isfile(plan_path) else 0.0
+        if html_mtime < os.path.getmtime(latest_log) or html_mtime < _latest_code_mtime() or html_mtime < plan_mtime:
             need_run = True
 
     if need_run:

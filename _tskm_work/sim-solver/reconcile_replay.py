@@ -28,6 +28,7 @@ from ct_table import (
     render_ct_table_markdown,
 )
 from ex_audit import audit_ex_allocation
+from plan_adjuster import apply_plan_adjustments, default_plan_path, load_plan_file
 from engine import (
     ActionDecision,
     BattleState,
@@ -365,6 +366,8 @@ def analyze_battle_file(
     pin_until_ct: int = 0,
     force_min_ct: bool = False,
     mode: str = "greedy",
+    plan_path: str = "",
+    auto_plan: bool = True,
 ) -> dict:
     events = load_jsonl(jsonl_path)
     start = next((e for e in reversed(events) if e.get("type") == "battle_start"), {})
@@ -428,6 +431,31 @@ def analyze_battle_file(
         explored_nodes = beam_res.explored_nodes
         tt_pruned = beam_res.tt_pruned
         eff_beam_w = beam_res.beam_width
+
+        # Optional AI / Analyst post-search adjustment plan (--plan or auto-discovered plans/<battle_ref>_plan.json)
+        plan_adjustment: Optional[dict] = None
+        resolved_plan_path = plan_path.strip() if plan_path else ""
+        if not resolved_plan_path and auto_plan and pin_until_ct == 0 and not force_min_ct and mode == "greedy":
+            bref = str(start.get("battle_ref", summary.get("battle_ref", "")) or "")
+            if bref:
+                cand_plan = default_plan_path(bref, jsonl_path)
+                if os.path.isfile(cand_plan):
+                    resolved_plan_path = cand_plan
+        if resolved_plan_path and os.path.isfile(resolved_plan_path):
+            plan_spec = load_plan_file(resolved_plan_path)
+            opt, plan_adjustment = apply_plan_adjustments(
+                plan_spec=plan_spec,
+                initial_state=search_init_state,
+                actual_decisions=actual_decisions,
+                beam_state=opt,
+                recorded_base_cts=search_recorded_base_cts,
+                base_ct_mode=search_base_ct_mode,
+                recorded_return_cts=p_return_cts if p_return_cts else None,
+                recorded_enemy_return_cts=e_return_cts if e_return_cts else None,
+            )
+            plan_adjustment["plan_file"] = os.path.basename(resolved_plan_path)
+            truncated_at_ct = None
+
         robustness = evaluate_plan_robustness(
             search_init_state,
             [h.decision for h in opt.history],
@@ -440,6 +468,7 @@ def analyze_battle_file(
         tt_pruned = 0
         eff_beam_w = 0
         robustness = None
+        plan_adjustment = None
 
     unit_names = {u.slot: u.name for u in init_state.allies}
 
@@ -513,6 +542,7 @@ def analyze_battle_file(
         "calibration": calibration,
         "ex_audit": ex_audit,
         "ct_tables": ct_bundle.to_dict(),
+        "plan_adjustment": plan_adjustment,
         "logged_summary": {
             "result": summary.get("result", "UNKNOWN"),
             "total_player_damage": int(summary.get("total_player_damage", 0) or 0),
@@ -747,14 +777,37 @@ def render_markdown_report(report: dict) -> str:
                 rob_banner += "（复现率 < 70%，可加 `--mode safe` 搜稳健轴）"
             rob_banner += "。"
 
-        lines.extend([
-            "## 1D. 表 B：我方 5 角色逐 CT 最优建议表（Optimal）",
-            "",
-            f"> 模拟总伤合计：**{ct_tables.get('optimal_total_damage', 0):,}**。{rob_banner}{trunc_note}",
-            "",
-            render_ct_table_markdown(optimal_ct_rows, unit_names_list, highlight_ct=hl_ct),
-            "",
-        ])
+        plan_adj = report.get("plan_adjustment") or None
+        if plan_adj and plan_adj.get("applied"):
+            bm = plan_adj.get("beam_baseline") or {}
+            ar = plan_adj.get("adjusted_result") or {}
+            lines.extend([
+                f"## 1D. 表 B：我方 5 角色逐 CT 最优建议表（🤖 AI 调优最终版 — {plan_adj.get('title', '')}）",
+                "",
+                f"> **AI 分析调优说明**（基于 `{plan_adj.get('base', 'beam')}` 经引擎实测验证，文件 `{plan_adj.get('plan_file', '')}`）：{plan_adj.get('summary', '')}",
+                f"> 三轨对比：实战 `{act['total_damage']:,}` (峰值 `{act['max_turn_damage']:,}`, 分 `{act['total_war_score']:,.1f}`) → 算法基线 `{bm.get('total_damage', 0):,}` (峰值 `{bm.get('max_turn_damage', 0):,}`, 分 `{bm.get('total_war_score', 0):,.1f}`) → **AI 调优版 `{ar.get('total_damage', 0):,}` (峰值 `{ar.get('max_turn_damage', 0):,}`, 分 `{ar.get('total_war_score', 0):,.1f}`)**。{rob_banner}{trunc_note}",
+                "",
+            ])
+            edits_app = plan_adj.get("edits_applied") or []
+            if edits_app:
+                lines.append("| 调优拍 | 调整说明 |")
+                lines.append("| ---: | :--- |")
+                for ea in edits_app:
+                    lines.append(f"| CT {ea['ct']} | {ea['reason']} |")
+                lines.append("")
+            lines.extend([
+                render_ct_table_markdown(optimal_ct_rows, unit_names_list, highlight_ct=hl_ct),
+                "",
+            ])
+        else:
+            lines.extend([
+                "## 1D. 表 B：我方 5 角色逐 CT 最优建议表（Optimal）",
+                "",
+                f"> 模拟总伤合计：**{ct_tables.get('optimal_total_damage', 0):,}**。{rob_banner}{trunc_note}",
+                "",
+                render_ct_table_markdown(optimal_ct_rows, unit_names_list, highlight_ct=hl_ct),
+                "",
+            ])
 
         compact_opt = ct_tables.get("compact_optimal_text") or render_compact_chart(optimal_ct_rows)
         if compact_opt:
@@ -829,6 +882,8 @@ def main() -> int:
     ap.add_argument("--mode", choices=["greedy", "safe"], default="greedy", help="greedy=max score, safe=robust P10 floor")
     ap.add_argument("--pin-until-ct", type=int, default=0, help="Lock actual decisions up to CT N, optimize after CT N")
     ap.add_argument("--force-min-ct", action="store_true", help="What-If: assume all allies roll minCT (100%% fastest-CT lock)")
+    ap.add_argument("--plan", default="", help="Optional AI/analyst adjustment plan JSON path")
+    ap.add_argument("--no-plan", action="store_true", help="Ignore auto-discovered plans/<battle_ref>_plan.json")
     ap.add_argument("--out-md", default="", help="Write Markdown report to this path")
     ap.add_argument("--out-json", default="", help="Write JSON report to this path")
     ap.add_argument("--calibrate-only", action="store_true", help="Skip Beam Search and only run per-tick calibration")
@@ -845,6 +900,8 @@ def main() -> int:
         pin_until_ct=args.pin_until_ct,
         force_min_ct=args.force_min_ct,
         mode=args.mode,
+        plan_path=args.plan,
+        auto_plan=not args.no_plan,
     )
 
     if args.out_md:
