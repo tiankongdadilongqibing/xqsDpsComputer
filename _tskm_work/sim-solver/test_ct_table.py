@@ -649,6 +649,72 @@ class CtTableTests(unittest.TestCase):
         self.assertIn(3, ex_edits[0].tail_affected_cts)
         self.assertIn("EX 降级/跳过", ex_edits[0].tail_warning)
 
+    def test_multi_copy_enemy_slots_414_20ct_mark_expiry_and_716_cleanup(self):
+        from engine import build_state_from_roster
+        from roster_loader import load_roster_from_events
+
+        # Multi-copy enemy wave (3 copies of same unit_key) must receive distinct slots 0, 1, 2
+        # so single-target 20CT 414 marks apply per-target and expire independently!
+        events = [
+            {
+                "type": "battle_start",
+                "battle_ref": "TEST-MULTI-ENEMY-414",
+                "time_limit_ct": 30,
+                "player_init_ex": 400,
+                "allies": [
+                    {
+                        "slot": 0, "is_player": True, "unit_id": 1001, "name": "标记手",
+                        "attr": 3, "camp": 1, "role": 2, "hp": 9000, "atk": 4000, "crit": 1500,
+                        "min_wt": 5, "max_wt": 5, "charge_wt": 5, "weight": 30, "ex_rate": 200,
+                        "skills": [
+                            {"id": -1, "sk_type": 1, "name": "EX1", "cost_ex": 90, "lv": 10, "effects": [{"type": 100, "v1": 10000, "target": 2}]},
+                            {"id": -1, "sk_type": 1, "name": "MarkEX2", "cost_ex": 180, "lv": 10, "effects": [
+                                {"type": 414, "v1": 5000, "time": 20, "target": 2},
+                                {"type": 100, "v1": 15000, "target": 2},
+                            ]},
+                            {"id": 90013, "sk_type": 8, "name": "SpecEX2+", "cost_ex": 90, "lv": 10, "effects": [{"type": 100, "v1": 25000, "target": 4}]},
+                            {"id": 90014, "sk_type": 8, "name": "AwakeBuff", "cost_ex": 0, "lv": 1, "effects": [{"type": 378, "v1": 30000, "time": 9999, "target": 1}]},
+                            {"id": 90015, "sk_type": 8, "name": "AwakeExit", "cost_ex": 0, "lv": 1, "effects": [{"type": 716, "v1": 378, "time": -1, "target": 1}]},
+                        ],
+                    }
+                ],
+                "enemies": [
+                    {"slot": 0, "is_player": False, "unit_id": 5001, "unit_key": "BOSS_COPY", "name": "分身Boss", "attr": 1, "hp": 100000000, "atk": 500, "min_wt": 30, "max_wt": 30, "weight": 100, "skills": []}
+                ],
+                "waves": [
+                    {"wave": 1, "is_boss": True, "enemy_hp": 100000000, "enemy_max_hp": 100000000, "enemy_stun": 10, "enemy_keys": ["BOSS_COPY", "BOSS_COPY", "BOSS_COPY"]}
+                ],
+            }
+        ]
+        roster = load_roster_from_events(events)
+        st = build_state_from_roster(roster)
+        self.assertEqual([e.slot for e in st.enemies], [0, 1, 2])
+        # Basis-point crit=1500 -> 15.0% (not 100%!)
+        self.assertAlmostEqual(st.allies[0].crit_rate_total(), 15.0, places=2)
+
+        # Apply 414 mark to E1 (slot 1) only -> E1 gets 50% named debuff while E0 & E2 remain 0%
+        st.allies[0].ct_pos = 0
+        apply_player_decision(st, ActionDecision(ct=0, kind="ATTACK", leader_slot=0, target_slot=1, ex_choices={0: 2}), record_details=True)
+        self.assertEqual(st.enemies[0].named_debuff_pct(), 0.0)
+        self.assertEqual(st.enemies[1].named_debuff_pct(), 50.0)
+        self.assertEqual(st.enemies[2].named_debuff_pct(), 0.0)
+
+        # After 20 ticks, E1's 20CT 414 mark expires back to 0%
+        for _ in range(20):
+            st.enemies[1].tick_buffs()
+        self.assertEqual(st.enemies[1].named_debuff_pct(), 0.0)
+
+        # Awakening 716 exit cleanup removes 378 buff when SpecEX2+ is cast
+        u0 = st.allies[0]
+        u0.is_awakening = True
+        u0.add_buff(378, 300.0, 9999)
+        self.assertTrue(u0.has_transform())
+        u0.ct_pos = 0
+        st.player_ex = 400
+        apply_player_decision(st, ActionDecision(ct=5, kind="ATTACK", leader_slot=0, target_slot=0, ex_choices={0: 2}), record_details=True)
+        self.assertFalse(u0.is_awakening)
+        self.assertFalse(u0.has_transform())
+
 
 if __name__ == "__main__":
     unittest.main()

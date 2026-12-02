@@ -8,6 +8,7 @@ Missing fields are explicitly reported in warnings[] rather than silently zeroed
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import dataclass, field
@@ -368,13 +369,25 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
     if raw_waves:
         for idx, rw in enumerate(raw_waves):
             keys = rw.get("enemy_keys", [])
-            w_enemies = [by_key[k] for k in keys if k in by_key] if keys else (all_enemies if idx == 0 else [])
+            if keys:
+                w_enemies = []
+                for e_slot, k in enumerate(keys):
+                    if k in by_key:
+                        en_copy = copy.deepcopy(by_key[k])
+                        en_copy.slot = e_slot
+                        w_enemies.append(en_copy)
+            else:
+                w_enemies = [copy.deepcopy(e) for e in all_enemies] if idx == 0 else []
             if not w_enemies and idx == 0:
-                w_enemies = list(all_enemies)
+                w_enemies = [copy.deepcopy(e) for e in all_enemies]
             is_boss_wave = bool(rw.get("is_boss", False))
-            for en in w_enemies:
+            for e_idx, en in enumerate(w_enemies):
                 if is_boss_wave:
                     en.is_boss = True
+            # Ensure distinct enemy slots if multiple copies shared the same template slot
+            if len({en.slot for en in w_enemies}) < len(w_enemies):
+                for e_idx, en in enumerate(w_enemies):
+                    en.slot = e_idx
             hp = int(rw.get("enemy_hp", 0) or 0)
             max_hp = int(rw.get("enemy_max_hp", hp) or hp)
             if max_hp <= 0:

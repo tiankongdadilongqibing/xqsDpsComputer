@@ -283,6 +283,7 @@ class SimUnit:
     skills: List[SimSkill] = field(default_factory=list)
     specific_skills: List[SimSkill] = field(default_factory=list)
     awakening_triggers: List[SimSkill] = field(default_factory=list)
+    awakening_exit_cleanups: List[SimSkill] = field(default_factory=list)
     buffs: List[SimBuff] = field(default_factory=list)
     static_passives: StaticPassiveStats = _EMPTY_STATIC_PASSIVES
     _stats_dirty: bool = True
@@ -352,6 +353,7 @@ class SimUnit:
             skills=self.skills,
             specific_skills=self.specific_skills,
             awakening_triggers=self.awakening_triggers,
+            awakening_exit_cleanups=self.awakening_exit_cleanups,
             buffs=[SimBuff(b.skill_type, b.value, b.rem_ct) for b in self.buffs] if self.buffs else [],
             static_passives=self.static_passives,
             _stats_dirty=self._stats_dirty,
@@ -443,7 +445,9 @@ class SimUnit:
                     named_total += b.value if b.value > 0 else NAMED_DEBUFF_DEFAULTS[st]
 
         self._c_atk = atk
-        self._c_crit_rate = 100.0 if (self.crit_rate + crit_r) >= 100.0 else (self.crit_rate + crit_r)
+        base_crit_pct = (self.crit_rate / 100.0) if self.crit_rate > 100 else float(self.crit_rate)
+        raw_crit = base_crit_pct + crit_r
+        self._c_crit_rate = 100.0 if raw_crit >= 100.0 else (0.0 if raw_crit <= 0.0 else raw_crit)
         self._c_crit_dmg = crit_d
         self._c_ct_red = ct_red
         self._c_weight = weight
@@ -1322,7 +1326,8 @@ def _execute_ex_skill(
             transform_mult = 1.21 if actor.has_transform() else 1.0
             for en in targets:
                 compat = 1 if actor_god else attribute_compatibility(actor.attr, en.attr, True)
-                is_crit = actor.crit_rate_total() >= 50.0
+                crit_p = actor.crit_rate_total() / 100.0
+                is_crit = crit_p >= 0.5
                 for _ in range(hits):
                     rush_before = state.player_rush
                     state.player_rush += 1
@@ -1336,9 +1341,10 @@ def _execute_ex_skill(
                     # Apply universal 801 skill-power multiplier (skip pre-scaled v3>=3 multi-hit variants)
                     pow_mult = 1.0 if (et == 101 and ef.v3 >= 3) else eff_pow
                     per_hit_pct = raw_pct * pow_mult * transform_mult
+                    use_exp_crit = actor.crit_rate > 100
                     b = build_brackets(
                         skill_base_pct=per_hit_pct,
-                        is_critical=is_crit,
+                        is_critical=(crit_p > 0.0) if use_exp_crit else is_crit,
                         crit_dmg_buff_pct=actor.crit_dmg_pct(),
                         compatibility=compat,
                         adv_dmg_buff_pct=actor.passive_adv_dmg_pct,
@@ -1352,6 +1358,8 @@ def _execute_ex_skill(
                         event_boost_pct=state.boost_pct,
                         damage_cut_pct=en.damage_cut_pct(actor.attr, actor.camp, rush_before, False, is_crit),
                     )
+                    if use_exp_crit and 0.0 < crit_p < 1.0:
+                        b.B = crit_p * b.B + (1.0 - crit_p) * 1.0
                     dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
                     total_dmg += dmg
                     _apply_enemy_damage(state, dmg)
@@ -1645,10 +1653,12 @@ def apply_player_decision(
         rush_before = state.player_rush
         state.player_rush += 1
         state.max_rush = max(state.max_rush, state.player_rush)
-        is_crit = actor.crit_rate_total() >= 50.0
+        crit_p = actor.crit_rate_total() / 100.0
+        is_crit = crit_p >= 0.5
+        use_exp_crit = actor.crit_rate > 100
         b = build_brackets(
             skill_base_pct=100.0,
-            is_critical=is_crit,
+            is_critical=(crit_p > 0.0) if use_exp_crit else is_crit,
             crit_dmg_buff_pct=actor.crit_dmg_pct(),
             compatibility=compat,
             adv_dmg_buff_pct=actor.passive_adv_dmg_pct,
@@ -1662,6 +1672,8 @@ def apply_player_decision(
             event_boost_pct=state.boost_pct,
             damage_cut_pct=target.damage_cut_pct(actor.attr, actor.camp, rush_before, False, is_crit),
         )
+        if use_exp_crit and 0.0 < crit_p < 1.0:
+            b.B = crit_p * b.B + (1.0 - crit_p) * 1.0
         norm_dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
         turn_dmg += norm_dmg
         _apply_enemy_damage(state, norm_dmg)
@@ -1751,13 +1763,20 @@ def apply_player_decision(
                             "skill_name": str(chosen_skill.name or ""),
                             "is_awakening_skill": bool(is_spec_cast),
                         }
-                    # After firing a Specific/OverWrite skill, exit awakening form and reset spec gauge
+                    # After firing a Specific/OverWrite skill, exit awakening form, run 716 exit cleanups, and reset spec gauge
                     if is_spec_cast:
                         actor.is_awakening = False
                         actor.spec_gauge_now = 0
                         actor.spec_uses_done += 1
                         if actor.spec_max_uses > 0 and actor.spec_uses_done >= actor.spec_max_uses:
                             actor.spec_gauge_max = 0
+                        for cln in actor.awakening_exit_cleanups:
+                            for cef in cln.effects:
+                                if cef.effect_type == 716 and cef.v1 > 0:
+                                    before_n = len(actor.buffs)
+                                    actor.buffs = [b for b in actor.buffs if b.skill_type != cef.v1]
+                                    if len(actor.buffs) != before_n:
+                                        actor._stats_dirty = True
                         just_reset_spec.add(actor.slot)
 
         actor.is_charge = False
@@ -2048,6 +2067,7 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
     base_skills: List[SimSkill] = []
     spec_skills: List[SimSkill] = []
     awak_triggers: List[SimSkill] = []
+    awak_cleanups: List[SimSkill] = []
     for idx, sk in enumerate(lu.active_skills):
         ss = _to_sim_skill(sk, overrides)
         sk_t = getattr(sk, "skill_data_type", 0)
@@ -2057,6 +2077,7 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
             if sk_lv <= 1:
                 # 716-only sub-skills (TargetExSkkillRelease) are awakening-exit cleanups, not entry triggers
                 if ss.effects and all(ef.effect_type == 716 for ef in ss.effects):
+                    awak_cleanups.append(ss)
                     continue
                 awak_triggers.append(ss)
             else:
@@ -2118,6 +2139,7 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
         skills=base_skills,
         specific_skills=spec_skills,
         awakening_triggers=awak_triggers,
+        awakening_exit_cleanups=awak_cleanups,
         buffs=timed_b,
         static_passives=static_p,
     )

@@ -24,6 +24,7 @@ from engine import (
     step_until_player_decision,
 )
 from mechanics import EX_DIVISORS, EX_GAUGE_CAP, compute_ex_gain
+from skill_interpreter import NAMED_DEBUFF_DEFAULTS
 
 
 @dataclass
@@ -140,8 +141,39 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
     if not arrived or not enemies:
         return []
 
-    primary_target = min(enemies, key=lambda e: (0 if e.is_stun else 1, 0 if e.is_boss else 1, e.slot))
+    primary_target = min(
+        enemies,
+        key=lambda e: (0 if e.is_stun else 1, 0 if e.named_debuff_pct() > 0 else 1, 0 if e.is_boss else 1, e.slot),
+    )
     leader = arrived[0]
+
+    def _target_for_ex_choices(ex_choices: Dict[int, int], act_lookup: Dict[int, list]) -> int:
+        if len(enemies) <= 1:
+            return primary_target.slot
+        # If any chosen skill applies a single-target named debuff (e.g. 414 Target, 20CT),
+        # pick the enemy with the shortest remaining duration (0 = unmarked) to spread/renew full AOE F-bracket!
+        mark_types = set()
+        for sl, ex_i in ex_choices.items():
+            if ex_i not in (1, 2):
+                continue
+            sks = act_lookup.get(sl) or []
+            if len(sks) >= ex_i:
+                for ef in sks[ex_i - 1].effects:
+                    if ef.effect_type in NAMED_DEBUFF_DEFAULTS and ef.target == 2:
+                        mark_types.add(ef.effect_type)
+        if not mark_types:
+            return primary_target.slot
+        rem_battle = max(0, state.max_ct - state.ct)
+        def _mark_rem(en) -> int:
+            best_r = 0
+            for b in en.buffs:
+                if b.skill_type in mark_types and b.rem_ct > best_r:
+                    best_r = int(b.rem_ct)
+            return best_r
+        cand_en = min(enemies, key=lambda e: (_mark_rem(e), 0 if e.is_stun else 1, e.slot))
+        if _mark_rem(cand_en) < rem_battle:
+            return cand_en.slot
+        return primary_target.slot
 
     candidates: List[ActionDecision] = []
 
@@ -197,7 +229,7 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
                     ct=state.ct,
                     kind="ATTACK",
                     leader_slot=u.slot,
-                    target_slot=primary_target.slot,
+                    target_slot=_target_for_ex_choices({u.slot: 2}, {u.slot: act_sk}),
                     ex_choices={u.slot: 2},
                     note=f"EX2({act_sk[1].name or 'EX2'})",
                 )
@@ -366,7 +398,7 @@ def generate_candidate_decisions(state: BattleState) -> List[ActionDecision]:
                         ct=state.ct,
                         kind="ATTACK",
                         leader_slot=ldr.slot,
-                        target_slot=primary_target.slot,
+                        target_slot=_target_for_ex_choices(combo, act_map),
                         ex_choices=dict(combo),
                         note=f"{tag}(L={ldr.name})",
                     )
