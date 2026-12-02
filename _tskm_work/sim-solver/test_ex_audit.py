@@ -101,7 +101,7 @@ class ExAuditTests(unittest.TestCase):
                     name="BaseEX1",
                     cost_ex=100,
                     effects=[
-                        SimEffect(effect_type=703, target=1, v1=1, time=15),
+                        SimEffect(effect_type=717, target=1, v1=1, time=15),
                         SimEffect(effect_type=746, target=1, v1=3, time=0),
                     ],
                 ),

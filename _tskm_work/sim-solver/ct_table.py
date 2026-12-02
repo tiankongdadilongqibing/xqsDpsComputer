@@ -62,30 +62,45 @@ def format_ct_cell(cell: "CtCell") -> str:
     if cell.acted:
         prefix = "[L] " if cell.is_leader else ""
         if cell.action_kind == "WAIT":
-            return f"{prefix}等Unison"
-        if cell.action_kind == "CHARGE":
+            base = f"{prefix}等Unison"
+        elif cell.action_kind == "CHARGE":
             rtag = _format_return_tag(cell.return_ct, cell.return_ct_min, cell.return_ct_max, True)
-            return f"{prefix}蓄力 {rtag}".strip()
-        if cell.action_kind in ("EX1", "EX2"):
+            base = f"{prefix}蓄力 {rtag}".strip()
+        elif cell.action_kind in ("EX1", "EX2"):
             bolt = "⚡" if cell.is_awakening_skill else ""
             rtag = _format_return_tag(cell.return_ct, cell.return_ct_min, cell.return_ct_max, cell.is_ct_locked)
-            return f"{prefix}{cell.action_kind}{bolt} {rtag}".strip()
-        rtag = _format_return_tag(cell.return_ct, cell.return_ct_min, cell.return_ct_max, cell.is_ct_locked)
-        return f"{prefix}普攻 {rtag}".strip()
+            base = f"{prefix}{cell.action_kind}{bolt} {rtag}".strip()
+        else:
+            rtag = _format_return_tag(cell.return_ct, cell.return_ct_min, cell.return_ct_max, cell.is_ct_locked)
+            base = f"{prefix}普攻 {rtag}".strip()
+
+        if cell.entered_ex2plus:
+            return f"{base} ★进EX2+"
+        if cell.is_ex2plus_ready and not cell.is_awakening_skill:
+            return f"{base} ⚡就绪"
+        return base
 
     if cell.idle_status == "dead":
         return "阵亡"
     if cell.idle_status == "stun":
-        return f"眩晕({cell.stun_ct})" if cell.stun_ct > 0 else "眩晕"
-    if cell.idle_status == "charge":
+        base = f"眩晕({cell.stun_ct})" if cell.stun_ct > 0 else "眩晕"
+    elif cell.idle_status == "charge":
         if cell.idle_ct_pos is not None and cell.idle_ct_pos > 0:
-            return f"蓄力({cell.idle_ct_pos}CT)"
-        return "蓄力"
-    if cell.idle_status == "wait":
-        return "待机Unison"
-    if cell.idle_ct_pos is not None:
-        return f"在 {cell.idle_ct_pos}CT"
-    return "—"
+            base = f"蓄力({cell.idle_ct_pos}CT)"
+        else:
+            base = "蓄力"
+    elif cell.idle_status == "wait":
+        base = "待机Unison"
+    elif cell.idle_ct_pos is not None:
+        base = f"在 {cell.idle_ct_pos}CT"
+    else:
+        base = "—"
+
+    if cell.entered_ex2plus:
+        return f"{base} ★进EX2+" if base != "—" else "★进EX2+"
+    if cell.is_ex2plus_ready:
+        return f"{base} ⚡就绪" if base != "—" else "⚡就绪"
+    return base
 
 
 @dataclass
@@ -97,6 +112,10 @@ class CtCell:
     action_kind: str = ""  # EX1 | EX2 | NORMAL | CHARGE | WAIT | ""
     skill_name: str = ""
     is_awakening_skill: bool = False
+    is_ex2plus_ready: bool = False
+    entered_ex2plus: bool = False
+    spec_gauge: int = 0
+    spec_gauge_max: int = 0
     return_ct: Optional[int] = None
     return_ct_min: Optional[int] = None
     return_ct_max: Optional[int] = None
@@ -116,6 +135,10 @@ class CtCell:
             "action_kind": self.action_kind,
             "skill_name": self.skill_name,
             "is_awakening_skill": self.is_awakening_skill,
+            "is_ex2plus_ready": self.is_ex2plus_ready,
+            "entered_ex2plus": self.entered_ex2plus,
+            "spec_gauge": self.spec_gauge,
+            "spec_gauge_max": self.spec_gauge_max,
             "return_ct": self.return_ct,
             "return_ct_min": self.return_ct_min,
             "return_ct_max": self.return_ct_max,
@@ -150,6 +173,7 @@ class CtRow:
     turn_damage: int
     stun_broken: bool = False
     pulled_to_1ct: bool = False
+    ex2plus_entered_names: List[str] = field(default_factory=list)
     note: str = ""
     segments: List[dict] = field(default_factory=list)
     active_buffs: Dict[str, List[dict]] = field(default_factory=dict)
@@ -177,6 +201,7 @@ class CtRow:
             "turn_damage": self.turn_damage,
             "stun_broken": self.stun_broken,
             "pulled_to_1ct": self.pulled_to_1ct,
+            "ex2plus_entered_names": list(self.ex2plus_entered_names),
             "note": self.note,
             "segments": self.segments,
             "active_buffs": self.active_buffs,
@@ -274,6 +299,7 @@ class CtComparisonBundle:
     mode: str = "greedy"
     force_min_ct: bool = False
     robustness: Optional[dict] = None
+    ex2plus_timeline: Dict[str, dict] = field(default_factory=dict)
     compact_actual_text: str = ""
     compact_optimal_text: str = ""
 
@@ -293,6 +319,7 @@ class CtComparisonBundle:
             "mode": self.mode,
             "force_min_ct": self.force_min_ct,
             "robustness": self.robustness,
+            "ex2plus_timeline": self.ex2plus_timeline,
             "compact_actual_text": self.compact_actual_text,
             "compact_optimal_text": self.compact_optimal_text,
         }
@@ -638,9 +665,12 @@ def build_actual_ct_table(events: List[dict]) -> Tuple[List[str], List[CtRow]]:
         )
 
     rows: List[CtRow] = []
+    prev_awake_by_slot: Dict[int, bool] = {}
+    consumed_in_snap_id: Dict[int, int] = {}
     for step_idx, b in enumerate(raw_beats, 1):
         snap_before = b["snap_before"]
         snap_after = b["snap_after"]
+        snap_before_id = id(snap_before) if snap_before is not None else -1
         amap_before = _snapshot_ally_map(snap_before)
         amap_after = _snapshot_ally_map(snap_after)
         emap_before = _snapshot_enemy_map(snap_before)
@@ -716,10 +746,22 @@ def build_actual_ct_table(events: List[dict]) -> Tuple[List[str], List[CtRow]]:
 
         # Build 5 character cells
         cells: List[CtCell] = []
+        entered_names: List[str] = []
         for sl in range(num_slots):
             uname = unit_names[sl]
             um = unit_meta.get(sl, {})
             u_snap = amap_before.get(sl)
+            sg_now = int((u_snap or {}).get("spec_g", 0) or 0)
+            sg_max = int((u_snap or {}).get("spec_max", 0) or 0)
+            aw_raw = bool((u_snap or {}).get("awake", False))
+            if snap_before_id != -1 and consumed_in_snap_id.get(sl) == snap_before_id:
+                aw_now = False
+            else:
+                aw_now = aw_raw
+            entered_now = aw_now and not prev_awake_by_slot.get(sl, False)
+            if entered_now:
+                entered_names.append(uname)
+
             if sl in actor_set:
                 is_ldr = sl == b["leader_slot"]
                 ex_info = b["ex_by_slot"].get(sl)
@@ -773,12 +815,22 @@ def build_actual_ct_table(events: List[dict]) -> Tuple[List[str], List[CtRow]]:
                     action_kind=akind,
                     skill_name=sname,
                     is_awakening_skill=is_awake,
+                    is_ex2plus_ready=aw_now,
+                    entered_ex2plus=entered_now,
+                    spec_gauge=sg_now,
+                    spec_gauge_max=sg_max,
                     return_ct=rc,
                     return_ct_min=r_min,
                     return_ct_max=r_max,
                     is_ct_locked=is_locked,
                     unit_damage=dmg_by_slot.get(sl, 0),
                 )
+                if is_awake:
+                    prev_awake_by_slot[sl] = False
+                    if snap_before_id != -1:
+                        consumed_in_snap_id[sl] = snap_before_id
+                else:
+                    prev_awake_by_slot[sl] = aw_now
             else:
                 if u_snap is None:
                     cell = CtCell(slot=sl, unit_name=uname, acted=False, idle_status="")
@@ -809,6 +861,11 @@ def build_actual_ct_table(events: List[dict]) -> Tuple[List[str], List[CtRow]]:
                         idle_status="moving",
                         idle_ct_pos=int(u_snap.get("ct_pos", 0) or 0),
                     )
+                cell.is_ex2plus_ready = aw_now and cell.idle_status != "dead"
+                cell.entered_ex2plus = entered_now and cell.idle_status != "dead"
+                cell.spec_gauge = sg_now
+                cell.spec_gauge_max = sg_max
+                prev_awake_by_slot[sl] = aw_now
             cell.display = format_ct_cell(cell)
             cells.append(cell)
 
@@ -847,6 +904,7 @@ def build_actual_ct_table(events: List[dict]) -> Tuple[List[str], List[CtRow]]:
                 turn_damage=turn_dmg,
                 stun_broken=stun_broken,
                 pulled_to_1ct=pulled_to_1ct,
+                ex2plus_entered_names=entered_names,
                 segments=seg_dicts,
                 active_buffs=_snapshot_active_buffs(snap_before, sorted(actor_set)),
                 return_cts={str(k): int(v) for k, v in b["return_cts"].items()},
@@ -871,6 +929,7 @@ def build_optimal_ct_table(
     ally_by_slot = {u.slot: u for u in allies}
 
     rows: List[CtRow] = []
+    prev_awake_by_slot: Dict[int, bool] = {}
     for step_idx, s in enumerate(optimal_state.history, 1):
         dec = s.decision
         actor_set = set(s.actor_slots)
@@ -883,10 +942,18 @@ def build_optimal_ct_table(
             dmg_by_slot[sg.attacker_slot] = dmg_by_slot.get(sg.attacker_slot, 0) + int(sg.damage)
 
         cells: List[CtCell] = []
+        entered_names: List[str] = []
         for sl in range(num_slots):
             uname = unit_names[sl]
             ub = u_before.get(sl, {})
             u_obj = ally_by_slot.get(sl)
+            sg_now = int(ub.get("spec_g", 0) or 0)
+            sg_max = int(ub.get("spec_max", 0) or 0)
+            aw_now = bool(ub.get("is_awakening", False))
+            entered_now = aw_now and not prev_awake_by_slot.get(sl, False)
+            if entered_now:
+                entered_names.append(uname)
+
             if sl in actor_set:
                 is_ldr = sl == dec.leader_slot
                 if dec.kind == "UNISON_WAIT":
@@ -938,12 +1005,17 @@ def build_optimal_ct_table(
                     action_kind=akind,
                     skill_name=sname,
                     is_awakening_skill=is_awake,
+                    is_ex2plus_ready=aw_now,
+                    entered_ex2plus=entered_now,
+                    spec_gauge=sg_now,
+                    spec_gauge_max=sg_max,
                     return_ct=rc,
                     return_ct_min=r_min,
                     return_ct_max=r_max,
                     is_ct_locked=is_locked,
                     unit_damage=dmg_by_slot.get(sl, 0),
                 )
+                prev_awake_by_slot[sl] = False if is_awake else aw_now
             else:
                 if not ub:
                     cell = CtCell(slot=sl, unit_name=uname, acted=False, idle_status="")
@@ -976,6 +1048,11 @@ def build_optimal_ct_table(
                         idle_status="moving",
                         idle_ct_pos=int(ub.get("ct_pos", 0) or 0),
                     )
+                cell.is_ex2plus_ready = aw_now and cell.idle_status != "dead"
+                cell.entered_ex2plus = entered_now and cell.idle_status != "dead"
+                cell.spec_gauge = sg_now
+                cell.spec_gauge_max = sg_max
+                prev_awake_by_slot[sl] = aw_now
             cell.display = format_ct_cell(cell)
             cells.append(cell)
 
@@ -1024,6 +1101,7 @@ def build_optimal_ct_table(
                 turn_damage=int(s.damage_dealt),
                 stun_broken=bool(s.stun_broken),
                 pulled_to_1ct=bool(s.pulled_to_1ct),
+                ex2plus_entered_names=entered_names,
                 note=str(dec.note or ""),
                 segments=seg_dicts,
                 active_buffs=buff_dicts,
@@ -1261,9 +1339,13 @@ def compute_minimal_edits(
         for tail_dec in actual_decisions[step_idx + 1:]:
             if sim.done:
                 break
+            clean_tail = _clone_decision(tail_dec, keep_recorded_return=keep_tail_ret)
+            clean_tail.ex_skill_ids.clear()
+            clean_tail.ex_skill_names.clear()
+            clean_tail.ex_costs.clear()
             apply_player_decision(
                 sim,
-                tail_dec,
+                clean_tail,
                 recorded_base_cts=recorded_base_cts,
                 base_ct_mode=base_ct_mode,
                 recorded_return_cts=recorded_return_cts if keep_tail_ret else None,
@@ -1507,9 +1589,105 @@ def render_compact_chart(rows: List[CtRow]) -> str:
     return "\n".join(lines)
 
 
+def build_ex2plus_timeline(
+    rows: List[CtRow],
+    unit_names: List[str],
+    max_ct: int = 30,
+) -> dict:
+    """Summarize exact EX2+ (awakening/specific skill) entry & release cycles per character."""
+    cycles: List[dict] = []
+    open_cycle: Dict[int, dict] = {}
+
+    for r in rows:
+        for c in r.cells:
+            sl = c.slot
+            if c.entered_ex2plus:
+                if sl in open_cycle:
+                    prev = open_cycle.pop(sl)
+                    prev["hold_cts"] = max(0, r.ct - int(prev["enter_ct"]))
+                    prev["status"] = "已覆盖"
+                    cycles.append(prev)
+                open_cycle[sl] = {
+                    "slot": sl,
+                    "unit_name": c.unit_name,
+                    "enter_ct": r.ct,
+                    "enter_ct_label": r.ct_label,
+                    "cast_ct": None,
+                    "cast_ct_label": None,
+                    "skill_name": "",
+                    "hold_cts": None,
+                    "status": "未释放",
+                }
+            if c.acted and c.is_awakening_skill:
+                if sl in open_cycle:
+                    cyc = open_cycle.pop(sl)
+                    cyc["cast_ct"] = r.ct
+                    cyc["cast_ct_label"] = r.ct_label
+                    cyc["skill_name"] = c.skill_name
+                    cyc["hold_cts"] = max(0, r.ct - int(cyc["enter_ct"]))
+                    cyc["status"] = "已释放"
+                    cycles.append(cyc)
+                else:
+                    cycles.append(
+                        {
+                            "slot": sl,
+                            "unit_name": c.unit_name,
+                            "enter_ct": None,
+                            "enter_ct_label": "—",
+                            "cast_ct": r.ct,
+                            "cast_ct_label": r.ct_label,
+                            "skill_name": c.skill_name,
+                            "hold_cts": None,
+                            "status": "已释放",
+                        }
+                    )
+
+    for sl, cyc in sorted(open_cycle.items()):
+        cyc["hold_cts"] = max(0, max_ct - int(cyc["enter_ct"]))
+        cyc["status"] = "未释放"
+        cycles.append(cyc)
+
+    cycles.sort(key=lambda x: (x["enter_ct"] if x["enter_ct"] is not None else (x["cast_ct"] or 0), x["slot"]))
+
+    per_unit: List[dict] = []
+    for sl, uname in enumerate(unit_names):
+        uc = [c for c in cycles if c["slot"] == sl]
+        enter_cts = [c["enter_ct"] for c in uc if c["enter_ct"] is not None]
+        cast_cts = [c["cast_ct"] for c in uc if c["cast_ct"] is not None]
+        unspent = sum(1 for c in uc if c["status"] == "未释放")
+        parts: List[str] = []
+        for c in uc:
+            if c["enter_ct"] is not None and c["cast_ct"] is not None:
+                parts.append(f"CT{c['enter_ct']}进→CT{c['cast_ct']}放")
+            elif c["enter_ct"] is not None:
+                parts.append(f"CT{c['enter_ct']}进→未释放")
+            elif c["cast_ct"] is not None:
+                parts.append(f"CT{c['cast_ct']}放")
+        per_unit.append(
+            {
+                "slot": sl,
+                "unit_name": uname,
+                "entries": len(enter_cts),
+                "casts": len(cast_cts),
+                "unspent": unspent,
+                "enter_cts": enter_cts,
+                "cast_cts": cast_cts,
+                "summary": ", ".join(parts) if parts else "—",
+            }
+        )
+
+    return {
+        "total_entries": sum(u["entries"] for u in per_unit),
+        "total_casts": sum(u["casts"] for u in per_unit),
+        "total_unspent": sum(u["unspent"] for u in per_unit),
+        "per_unit": per_unit,
+        "cycles": cycles,
+    }
+
+
 def export_ct_table_csv(rows: List[CtRow], unit_names: List[str], csv_path: str) -> None:
     """Export per-CT 5-character table as UTF-8 with BOM CSV (opens cleanly in Excel without garbled CJK)."""
-    headers = ["Wave", "CT", "指令"] + list(unit_names) + ["Sister", "目标", "EX前", "EX后", "EX溢出", "RUSH前", "RUSH后", "当拍伤害", "角标"]
+    headers = ["Wave", "CT", "指令"] + list(unit_names) + ["进EX2+", "Sister", "目标", "EX前", "EX后", "EX溢出", "RUSH前", "RUSH后", "当拍伤害", "角标"]
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(headers)
@@ -1528,6 +1706,7 @@ def export_ct_table_csv(rows: List[CtRow], unit_names: List[str], csv_path: str)
                 [r.wave, r.ct_label, r.kind]
                 + unit_cells[: len(unit_names)]
                 + [
+                    ", ".join(r.ex2plus_entered_names) if r.ex2plus_entered_names else "—",
                     ", ".join(r.sisters) if r.sisters else "—",
                     r.target_label,
                     r.ex_before,
@@ -1585,6 +1764,10 @@ def build_ct_comparison_bundle(
         max((r.ct for r in actual_rows), default=0),
         max((r.ct for r in optimal_rows), default=0),
     )
+    ex2plus_timeline = {
+        "actual": build_ex2plus_timeline(actual_rows, unit_names, max_ct=max_ct),
+        "optimal": build_ex2plus_timeline(optimal_rows, unit_names, max_ct=max_ct),
+    }
     return CtComparisonBundle(
         unit_names=unit_names,
         max_ct=max_ct,
@@ -1600,6 +1783,7 @@ def build_ct_comparison_bundle(
         mode=mode,
         force_min_ct=force_min_ct,
         robustness=robustness,
+        ex2plus_timeline=ex2plus_timeline,
         compact_actual_text=render_compact_chart(actual_rows),
         compact_optimal_text=render_compact_chart(optimal_rows),
     )

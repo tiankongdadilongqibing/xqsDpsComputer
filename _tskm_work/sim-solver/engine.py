@@ -273,6 +273,9 @@ class SimUnit:
     is_awakening: bool = False
     spec_gauge_now: int = 0
     spec_gauge_max: int = 0
+    spec_max_uses: int = 0  # 0 = unlimited; >0 when 718 AddSubExGauge caps total EX2+ uses (1 + v1)
+    spec_uses_done: int = 0
+    spec_ex_only: bool = False  # True when personal spec_gauge charges on own EX cast rather than Normal
     ex_cast_count: int = 0
     stack_level: int = 0
     stack_max: int = 10
@@ -339,6 +342,9 @@ class SimUnit:
             is_awakening=self.is_awakening,
             spec_gauge_now=self.spec_gauge_now,
             spec_gauge_max=self.spec_gauge_max,
+            spec_max_uses=self.spec_max_uses,
+            spec_uses_done=self.spec_uses_done,
+            spec_ex_only=self.spec_ex_only,
             ex_cast_count=self.ex_cast_count,
             stack_level=self.stack_level,
             stack_max=self.stack_max,
@@ -688,6 +694,7 @@ class SimStepLog:
     stun_broken: bool = False
     target_stunned: bool = False
     pulled_to_1ct: bool = False
+    ex2plus_entered_slots: List[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1193,11 +1200,12 @@ def _execute_ex_skill(
         dur = ef.time if ef.time > 0 else 20
 
         if et in OVERWRITE_FORM_TYPES:
-            # Generic OverWrite / ModeChange form toggle (e.g. 703/707/717/720 when standalone)
-            targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
-            for ally in targets:
-                if ally.specific_skills:
-                    ally.is_awakening = True
+            # Generic OverWrite / ModeChange form toggle (717/720 standalone; 703/707 only for gauge-less units)
+            if et not in (703, 707):
+                targets = resolve_ally_targets(ef.target, actor, alive_allies, unison_allies, ef.target_val, ef.target_val2)
+                for ally in targets:
+                    if ally.specific_skills and ally.spec_gauge_max <= 0:
+                        ally.is_awakening = True
         elif et in STACK_LEVEL_TYPES:
             # Generic stack counter (ExplosionLv 746/747, RevelationLv 751/752, etc.)
             if et == 746:
@@ -1294,9 +1302,8 @@ def _execute_ex_skill(
                 if ally.slot != actor.slot or (is_sister_or_trigger and ally.ct_pos > 0):
                     ally.ct_pos = apply_pull_forward(ally.ct_pos, pull, ally.is_stun)
         elif et in EX_GAUGE_UP_TYPES:
-            if et == 718 and 0 < ef.v1 <= 10:  # AddSubExGauge (spec gauge increment)
-                if actor.spec_gauge_max > 0:
-                    actor.spec_gauge_now = min(actor.spec_gauge_max, actor.spec_gauge_now + ef.v1)
+            if et == 718 and 0 < ef.v1 <= 10:  # AddSubExGauge (spec gauge recharge cap handled at unit init)
+                pass
             else:
                 ex_overflow += _add_player_ex(state, max(0, ef.v1))
         elif et in STUN_GAUGE_DOWN_TYPES:
@@ -1412,6 +1419,8 @@ def _snapshot_unit_states(allies: List[SimUnit]) -> Dict[int, dict]:
             "is_charge": bool(u.is_charge),
             "is_waiting_unison": bool(u.is_waiting_unison),
             "is_awakening": bool(u.is_awakening),
+            "spec_g": int(u.spec_gauge_now),
+            "spec_max": int(u.spec_gauge_max),
             "fastest_ct_lock": bool(u.fastest_ct_lock),
             "min_wt": int(u.min_wt),
             "max_wt": int(u.max_wt),
@@ -1558,7 +1567,9 @@ def apply_player_decision(
     leader = ordered[0]
     is_unison = len(ordered) >= 2
     ex_casts_in_turn = 0
+    ex1_casts_in_turn = 0
     ex2_casts_in_turn = 0
+    ex_cast_slots = set()
     just_reset_spec = set()
 
     # Pre-turn Sister activations (recorded replay OR explicit Beam Search sister_triggers)
@@ -1628,7 +1639,7 @@ def apply_player_decision(
                 turn_dmg += s_dmg
                 step_ex_overflow += s_ovf
 
-    for actor in ordered:
+    for actor_idx, actor in enumerate(ordered):
         # 1. Normal attack first
         compat = 1 if actor.has_god_attr() else attribute_compatibility(actor.attr, target.attr, True)
         rush_before = state.player_rush
@@ -1696,7 +1707,7 @@ def apply_player_decision(
                 elif len(act_skills) >= 1:
                     chosen_skill = act_skills[0]
             if chosen_skill is not None:
-                is_spec_cast = chosen_skill in actor.specific_skills
+                is_spec_cast = bool(chosen_skill in actor.specific_skills and chosen_skill not in actor.skills)
                 # If a specific/awakening EX is fired in replay before gauge crossed spec_max, fire entry triggers first
                 if is_spec_cast and not actor.is_awakening and actor.awakening_triggers:
                     for trig in actor.awakening_triggers:
@@ -1705,12 +1716,20 @@ def apply_player_decision(
                         turn_dmg += t_dmg
                         step_ex_overflow += t_ovf
                 eff_cost = int(rec_cost) if rec_cost is not None and rec_cost >= 0 else chosen_skill.cost_ex
-                if state.player_ex >= eff_cost:
-                    if eff_cost != chosen_skill.cost_ex:
+                # Real game Unison EX budget allows casting against total Unison Normal EX gain,
+                # clamping intermediate player_ex at 0 (e.g. live CT 11: 164 - 170 -> 0, refilled by trailing actors).
+                rem_uni_norm_ex = 0
+                if is_unison and state.player_ex < eff_cost and actor_idx + 1 < len(ordered):
+                    for trail_u in ordered[actor_idx + 1:]:
+                        t_div = EX_DIVISORS.get("charged_attack", 3.0) if trail_u.is_charge else EX_DIVISORS.get("normal", 3.75)
+                        rem_uni_norm_ex += compute_ex_gain(trail_u.ex_rate, trail_u.ex_rate_buff_sum(), t_div)
+                if state.player_ex + rem_uni_norm_ex >= eff_cost:
+                    pay_cost = min(eff_cost, state.player_ex)
+                    if pay_cost != chosen_skill.cost_ex:
                         chosen_skill = SimSkill(
                             skill_id=chosen_skill.skill_id,
                             name=chosen_skill.name,
-                            cost_ex=eff_cost,
+                            cost_ex=pay_cost,
                             cool_time=chosen_skill.cool_time,
                             lv=chosen_skill.lv,
                             skill_data_type=chosen_skill.skill_data_type,
@@ -1720,8 +1739,11 @@ def apply_player_decision(
                     turn_dmg += ex_dmg
                     step_ex_overflow += ovf
                     ex_casts_in_turn += 1
+                    ex_cast_slots.add(actor.slot)
                     if ex_choice == 2:
                         ex2_casts_in_turn += 1
+                    else:
+                        ex1_casts_in_turn += 1
                     if record_details:
                         ex_skills_used[actor.slot] = {
                             "ex_index": int(ex_choice),
@@ -1733,6 +1755,9 @@ def apply_player_decision(
                     if is_spec_cast:
                         actor.is_awakening = False
                         actor.spec_gauge_now = 0
+                        actor.spec_uses_done += 1
+                        if actor.spec_max_uses > 0 and actor.spec_uses_done >= actor.spec_max_uses:
+                            actor.spec_gauge_max = 0
                         just_reset_spec.add(actor.slot)
 
         actor.is_charge = False
@@ -1823,7 +1848,7 @@ def apply_player_decision(
     # 4. Return CT for all acted allies (per-actor recorded return_ct takes precedence when replaying;
     # 376 MoveBackTargetFix overrides computed return_ct during Beam Search / forward simulation)
     ret_map = {}
-    for actor in ordered:
+    for actor_idx, actor in enumerate(ordered):
         fix_ct = actor.consume_return_ct_fix()
         ct_red_now = actor.ct_reduction_pct()
         if actor.slot in decision.recorded_return_cts:
@@ -1861,21 +1886,21 @@ def apply_player_decision(
 
     # 5. Generic spec_gauge accumulation & post-return awakening entry triggers (sk_type == 8, lv == 1)
     acted_slots = {u.slot for u in ordered}
+    ex2plus_entered_slots: List[int] = []
+    party_ex_gauge_gain = ex1_casts_in_turn + 2 * ex2_casts_in_turn
     for u in state.allies:
         if u.dead or u.spec_gauge_max <= 0 or u.is_awakening or u.slot in just_reset_spec:
             continue
         if u.spec_gauge_max <= 5:
-            gain = 1 if u.slot in acted_slots else 0
+            gain = 1 if (u.slot in ex_cast_slots if u.spec_ex_only else u.slot in acted_slots) else 0
         else:
-            # Party-action gauge (e.g. spec_max=10 or 15): actors + (ex_casts - 1) + sister-2EX bonus, capped at 5
-            base_g = len(ordered) + max(0, ex_casts_in_turn - 1)
-            if sis_fired_in_turn > 0 and len(ordered) <= 2 and ex2_casts_in_turn >= 2:
-                base_g += 1
-            gain = min(5, base_g) if ordered else 0
+            # Party-wide EX gauge (e.g. spec_max=10 or 15): +1 per EX1 cast, +2 per EX2 cast in this turn
+            gain = party_ex_gauge_gain
         if gain > 0:
             u.spec_gauge_now = min(u.spec_gauge_max, u.spec_gauge_now + gain)
         if u.spec_gauge_now >= u.spec_gauge_max:
             u.is_awakening = True
+            ex2plus_entered_slots.append(u.slot)
             for trig in u.awakening_triggers:
                 trig_sk = SimSkill(skill_id=trig.skill_id, name=trig.name, cost_ex=0, effects=trig.effects)
                 t_dmg, t_ovf = _execute_ex_skill(state, u, trig_sk, target, ordered, segs, is_sister_or_trigger=True)
@@ -1929,6 +1954,7 @@ def apply_player_decision(
             stun_broken=stun_broken,
             target_stunned=bool(target_stunned_before or target.is_stun),
             pulled_to_1ct=pulled_to_1ct,
+            ex2plus_entered_slots=ex2plus_entered_slots,
         )
     )
     return state
@@ -2048,6 +2074,19 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
     )
     sg_now = int(getattr(lu, "spec_gauge_now", 0) or 0)
     sg_max = int(getattr(lu, "spec_gauge_max", 0) or 0)
+    # Generic 718 (AddSubExGauge) sub-skill sets finite EX2+ uses = 1 + v1 per battle
+    spec_max_uses = 0
+    for trig in awak_triggers:
+        for ef in trig.effects:
+            if ef.effect_type == 718 and 0 < ef.v1 <= 10:
+                spec_max_uses = 1 + int(ef.v1)
+    # Personal spec_gauge units with ShbNote (749/750) or SUP role charge only on own EX cast
+    has_shb_note = any(
+        ef.effect_type in (749, 750)
+        for sk in (base_skills + spec_skills + awak_triggers)
+        for ef in sk.effects
+    )
+    spec_ex_only = bool(sg_max > 0 and sg_max <= 5 and (has_shb_note or lu.role == 4))
     return SimUnit(
         slot=lu.slot,
         is_player=lu.is_player,
@@ -2072,6 +2111,8 @@ def _to_sim_unit(lu: LoadedUnit, overrides: Dict[int, dict]) -> SimUnit:
         is_awakening=(sg_max > 0 and sg_now >= sg_max),
         spec_gauge_now=sg_now,
         spec_gauge_max=sg_max,
+        spec_max_uses=spec_max_uses,
+        spec_ex_only=spec_ex_only,
         stack_level=int(getattr(lu, "explosion_lv", 0) or 0),
         sub_races=list(getattr(lu, "sub_races", [])),
         skills=base_skills,

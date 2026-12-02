@@ -113,6 +113,7 @@ def apply_plan_adjustments(
     applied_edits: List[dict] = []
     reasons_by_ct: Dict[str, List[str]] = {}
     adjusted_cts: List[int] = []
+    first_edit_idx: Optional[int] = None
 
     for ed in edits_raw:
         if not isinstance(ed, dict):
@@ -134,6 +135,8 @@ def apply_plan_adjustments(
                     break
         if match_idx is None:
             continue
+        if first_edit_idx is None or match_idx < first_edit_idx:
+            first_edit_idx = match_idx
 
         d = decisions[match_idx]
         if "kind" in ed and ed["kind"]:
@@ -183,6 +186,14 @@ def apply_plan_adjustments(
                 "reason": reason,
             }
         )
+
+    # From the first edited step onward, clear logged skill IDs/names/costs so the engine
+    # resolves EX1/EX2 vs EX2+ strictly from simulated awakening/spec_gauge state (no illegal double-EX2+).
+    if first_edit_idx is not None:
+        for d in decisions[first_edit_idx:]:
+            d.ex_skill_ids.clear()
+            d.ex_skill_names.clear()
+            d.ex_costs.clear()
 
     # Replay the adjusted decisions deterministically with full WP-5 details
     pinned_cnt = len(decisions) if base_mode == "actual" else 0

@@ -604,6 +604,10 @@ def _rows_from_dicts(row_dicts: List[dict]) -> List[CtRow]:
                 action_kind=str(c.get("action_kind", "")),
                 skill_name=str(c.get("skill_name", "")),
                 is_awakening_skill=bool(c.get("is_awakening_skill", False)),
+                is_ex2plus_ready=bool(c.get("is_ex2plus_ready", False)),
+                entered_ex2plus=bool(c.get("entered_ex2plus", False)),
+                spec_gauge=int(c.get("spec_gauge", 0) or 0),
+                spec_gauge_max=int(c.get("spec_gauge_max", 0) or 0),
                 return_ct=c.get("return_ct"),
                 return_ct_min=c.get("return_ct_min"),
                 return_ct_max=c.get("return_ct_max"),
@@ -638,6 +642,7 @@ def _rows_from_dicts(row_dicts: List[dict]) -> List[CtRow]:
                 turn_damage=int(r.get("turn_damage", 0)),
                 stun_broken=bool(r.get("stun_broken", False)),
                 pulled_to_1ct=bool(r.get("pulled_to_1ct", False)),
+                ex2plus_entered_names=list(r.get("ex2plus_entered_names") or []),
                 note=str(r.get("note", "")),
                 segments=list(r.get("segments") or []),
                 active_buffs=dict(r.get("active_buffs") or {}),
@@ -756,11 +761,36 @@ def render_markdown_report(report: dict) -> str:
                 )
             lines.append("")
 
+        ex2_tl = ct_tables.get("ex2plus_timeline") or {}
+        act_ex2 = ex2_tl.get("actual") or {}
+        opt_ex2 = ex2_tl.get("optimal") or {}
+        if (act_ex2.get("total_entries", 0) or act_ex2.get("total_casts", 0)
+                or opt_ex2.get("total_entries", 0) or opt_ex2.get("total_casts", 0)):
+            lines.extend([
+                "## 1B-2. EX2+（觉醒/特化技）进入与释放周期对照",
+                "",
+                f"> 实战总计进入 **{act_ex2.get('total_entries', 0)}** 次 / 释放 **{act_ex2.get('total_casts', 0)}** 次（未释放 {act_ex2.get('total_unspent', 0)} 次）；最优轴总计进入 **{opt_ex2.get('total_entries', 0)}** 次 / 释放 **{opt_ex2.get('total_casts', 0)}** 次（未释放 {opt_ex2.get('total_unspent', 0)} 次）。",
+                "",
+                "| 角色 | 实战 EX2+ 进入→释放周期 | 实战(进/放/未放) | 最优 EX2+ 进入→释放周期 | 最优(进/放/未放) |",
+                "| :--- | :--- | :---: | :--- | :---: |",
+            ])
+            act_pu = {u["slot"]: u for u in (act_ex2.get("per_unit") or [])}
+            opt_pu = {u["slot"]: u for u in (opt_ex2.get("per_unit") or [])}
+            for sl, uname in enumerate(unit_names_list):
+                au = act_pu.get(sl) or {}
+                ou = opt_pu.get(sl) or {}
+                a_stat = f"{au.get('entries', 0)} / {au.get('casts', 0)} / {au.get('unspent', 0)}"
+                o_stat = f"{ou.get('entries', 0)} / {ou.get('casts', 0)} / {ou.get('unspent', 0)}"
+                lines.append(
+                    f"| {uname} | {au.get('summary', '—')} | {a_stat} | {ou.get('summary', '—')} | {o_stat} |"
+                )
+            lines.append("")
+
         hl_ct = first_div["ct"] if first_div else None
         lines.extend([
             "## 1C. 表 A：我方 5 角色逐 CT 实战操作表（Actual）",
             "",
-            f"> 实录段伤合计：**{ct_tables.get('actual_total_damage', 0):,}**（与 `.jsonl` 原始 `damage_segment` 总和误差 `0`）。角标：`[L]` 队长、`⚡` 觉醒特化技、`(→N🔒)` 确定落点、`★破晕`、`⚠+N` EX溢出、`🔗1CT` 拉条衔接。",
+            f"> 实录段伤合计：**{ct_tables.get('actual_total_damage', 0):,}**（与 `.jsonl` 原始 `damage_segment` 总和误差 `0`）。角标：`[L]` 队长、`⚡` 觉醒特化技、`★进EX2+` 本拍进入EX2+、`⚡就绪` EX2+待释放、`(→N🔒)` 确定落点、`★破晕`、`⚠+N` EX溢出、`🔗1CT` 拉条衔接。",
             "",
             render_ct_table_markdown(actual_ct_rows, unit_names_list, highlight_ct=hl_ct),
             "",

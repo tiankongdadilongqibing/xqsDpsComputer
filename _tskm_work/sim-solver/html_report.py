@@ -224,6 +224,26 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   .stag.stun { background: rgba(188, 140, 255, 0.2); color: var(--purple); }
   .stag.loop { background: rgba(63, 185, 80, 0.2); color: var(--green); }
   .stag.ovf { background: rgba(248, 81, 73, 0.2); color: var(--red); }
+  .ex2-enter {
+    display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10px; font-weight: 700;
+    background: rgba(188, 140, 255, 0.24); color: #e2c5ff; border: 1px solid rgba(188, 140, 255, 0.65);
+    margin-left: 3px; vertical-align: middle;
+  }
+  .ex2-ready {
+    display: inline-block; padding: 0 4px; border-radius: 4px; font-size: 10px; font-weight: 600;
+    background: rgba(242, 204, 96, 0.14); color: var(--gold); border: 1px solid rgba(242, 204, 96, 0.45);
+    margin-left: 3px; vertical-align: middle;
+  }
+  .ex2-unspent {
+    display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 700;
+    background: rgba(210, 153, 34, 0.2); color: var(--orange); border: 1px solid rgba(210, 153, 34, 0.5);
+  }
+  .ex2-card {
+    background: #0a0e14; border: 1px solid rgba(188, 140, 255, 0.4); border-radius: 8px;
+    padding: 12px 14px; margin-bottom: 14px;
+  }
+  .ex2-card h3 { margin: 0 0 6px 0; font-size: 14px; color: var(--purple); }
+  .ex2-card .ex2-sub { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
   .mtag {
     display: inline-block; margin-top: 2px; padding: 1px 5px; border-radius: 4px;
     font-size: 10px; font-weight: 700; background: rgba(248,81,73,0.2); color: var(--red);
@@ -292,6 +312,7 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="tab-pane active" id="pane-ct-tables">
     <div id="ai-plan-box"></div>
     <div class="summary-grid" id="ct-summary-grid"></div>
+    <div id="ex2plus-timeline-box"></div>
 
     <section>
       <div class="toolbar">
@@ -488,12 +509,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
     const retStr = Object.entries(node.return_cts || {}).map(([s,c]) => `S${Number(s)+1}→${c}CT`).join(", ") || "-";
     const sisStr = (node.sisters && node.sisters.length) ? ` | Sister: ${node.sisters.join(", ")}` : "";
+    const ex2Str = (node.ex2plus_entered_names && node.ex2plus_entered_names.length) ? ` | ★进EX2+: ${node.ex2plus_entered_names.join(", ")}` : "";
     const titleAct = node.action || (node.cells ? node.cells.filter(c=>c.acted).map(c=>(c.is_leader?'[L]':'')+c.unit_name+':'+c.action_kind).join(' + ') : node.kind);
     const exAfter = node.ex_after !== undefined ? node.ex_after : node.ex;
     document.getElementById(boxId).innerHTML = `
       <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
         <div><strong>[${esc(trackName)}] Step #${node.step} · CT ${esc(node.ct_label ?? node.ct)} (Wave ${node.wave||1})</strong> — ${esc(titleAct)}</div>
-        <div style="font-size:12px;color:var(--muted);">EX: ${node.ex_before ?? '-'} → ${exAfter} ${node.ex_overflow ? '(⚠溢出 '+node.ex_overflow+'!)' : ''} | 落点: ${esc(retStr)}${esc(sisStr)}</div>
+        <div style="font-size:12px;color:var(--muted);">EX: ${node.ex_before ?? '-'} → ${exAfter} ${node.ex_overflow ? '(⚠溢出 '+node.ex_overflow+'!)' : ''} | 落点: ${esc(retStr)}${esc(sisStr)}${esc(ex2Str)}</div>
       </div>
       <div style="margin-bottom:8px;">${buffHtml}</div>
       ${segHtml}
@@ -550,6 +572,40 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   editHtml += `</div>`;
   document.getElementById("ct-summary-grid").innerHTML = divHtml + editHtml;
 
+  // EX2+ (Awakening / Specific Skill) entry & cast timeline comparison
+  const ex2Tl = ctTables.ex2plus_timeline || {};
+  const actEx2 = ex2Tl.actual || {};
+  const optEx2 = ex2Tl.optimal || {};
+  if ((actEx2.total_entries || 0) + (actEx2.total_casts || 0) + (optEx2.total_entries || 0) + (optEx2.total_casts || 0) > 0) {
+    const actBySlot = {};
+    (actEx2.per_unit || []).forEach(u => { actBySlot[u.slot] = u; });
+    const optBySlot = {};
+    (optEx2.per_unit || []).forEach(u => { optBySlot[u.slot] = u; });
+    const fmtCnt = (u) => {
+      const e = (u && u.entries) || 0;
+      const c = (u && u.casts) || 0;
+      const un = (u && u.unspent) || 0;
+      return `${e}进 / ${c}放` + (un > 0 ? ` <span class="ex2-unspent">未放${un}</span>` : "");
+    };
+    const rowsHtml = unitNames.map((uname, sl) => {
+      const au = actBySlot[sl] || {};
+      const ou = optBySlot[sl] || {};
+      return `<tr>` +
+        `<td><strong>${esc(uname)}</strong></td>` +
+        `<td>${esc(au.summary || "—")}</td>` +
+        `<td class="num">${fmtCnt(au)}</td>` +
+        `<td>${esc(ou.summary || "—")}</td>` +
+        `<td class="num">${fmtCnt(ou)}</td>` +
+        `</tr>`;
+    }).join("");
+    document.getElementById("ex2plus-timeline-box").innerHTML =
+      `<div class="ex2-card">` +
+      `<h3>⚡ EX2+（觉醒/特化技）进入与释放周期对照</h3>` +
+      `<div class="ex2-sub">实战：共进 <strong>${actEx2.total_entries || 0}</strong> 次 / 释放 <strong>${actEx2.total_casts || 0}</strong> 次（未释放 ${actEx2.total_unspent || 0} 次） · 最优轴：共进 <strong>${optEx2.total_entries || 0}</strong> 次 / 释放 <strong>${optEx2.total_casts || 0}</strong> 次（未释放 ${optEx2.total_unspent || 0} 次）。表格中 <span class="ex2-enter">★进EX2+</span> 表示本拍刚进入觉醒态，<span class="ex2-ready">⚡就绪</span> 表示 EX2+ 待释放（悬停任意单元格可查看觉醒槽进度）。</div>` +
+      `<table class="std"><thead><tr><th>角色</th><th>实战 EX2+ 进入→释放</th><th class="num">实战统计</th><th>最优 EX2+ 进入→释放</th><th class="num">最优统计</th></tr></thead><tbody>` +
+      rowsHtml + `</tbody></table></div>`;
+  }
+
   // Subtitles for Table A & Table B
   document.getElementById("tbl-actual-sub").textContent =
     `共 ${actualRows.length} 拍 · 实录总伤 ${fmt(ctTables.actual_total_damage || 0)} (与 .jsonl 误差 0)`;
@@ -568,6 +624,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   });
 
   function renderCellHtml(cell, isOptimalTable) {
+    const gaugeTip = (cell.spec_gauge_max && cell.spec_gauge_max > 0)
+      ? `觉醒槽 ${cell.spec_gauge || 0}/${cell.spec_gauge_max}` + (cell.is_ex2plus_ready ? " (EX2+就绪)" : "")
+      : (cell.is_ex2plus_ready ? "EX2+已就绪" : "");
+    const ex2Badge = cell.entered_ex2plus
+      ? `<span class="ex2-enter">★进EX2+</span>`
+      : ((cell.is_ex2plus_ready && !(cell.acted && cell.is_awakening_skill)) ? `<span class="ex2-ready">⚡就绪</span>` : "");
+
     if (cell.acted) {
       const ldr = cell.is_leader ? `<span class="cell-ldr">[L]</span> ` : "";
       const bolt = cell.is_awakening_skill ? "⚡" : "";
@@ -584,16 +647,31 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
           retBadge = ` <span class="ret-rng">→${cell.return_ct}</span>`;
         }
       }
-      const titleTip = cell.skill_name ? ` title="${esc(cell.skill_name)} (伤 ${fmt(cell.unit_damage)})"` : "";
-      return `<span class="cell-act"${titleTip}>${ldr}${esc(actTxt)}${retBadge}</span>`;
+      const tipParts = [];
+      if (cell.skill_name) tipParts.push(`${cell.skill_name} (伤 ${fmt(cell.unit_damage)})`);
+      else if (cell.unit_damage) tipParts.push(`伤 ${fmt(cell.unit_damage)}`);
+      if (gaugeTip) tipParts.push(gaugeTip);
+      const titleTip = tipParts.length ? ` title="${esc(tipParts.join(' · '))}"` : "";
+      return `<span class="cell-act"${titleTip}>${ldr}${esc(actTxt)}${retBadge}${ex2Badge}</span>`;
     }
+    const idleTitle = gaugeTip ? ` title="${esc(gaugeTip)}"` : "";
     if (cell.idle_status === "stun") {
-      return `<span class="cell-stun">眩晕${cell.stun_ct > 0 ? '('+cell.stun_ct+')' : ''}</span>`;
+      return `<span class="cell-stun"${idleTitle}>眩晕${cell.stun_ct > 0 ? '('+cell.stun_ct+')' : ''}${ex2Badge}</span>`;
     }
     if (cell.idle_status === "dead") {
       return `<span class="cell-stun">阵亡</span>`;
     }
-    return `<span class="cell-idle">${esc(cell.display || "—")}</span>`;
+    let idleBase = "—";
+    if (cell.idle_status === "charge") {
+      idleBase = (cell.idle_ct_pos && cell.idle_ct_pos > 0) ? `蓄力(${cell.idle_ct_pos}CT)` : "蓄力";
+    } else if (cell.idle_status === "wait") {
+      idleBase = "待机Unison";
+    } else if (cell.idle_ct_pos !== null && cell.idle_ct_pos !== undefined) {
+      idleBase = `在 ${cell.idle_ct_pos}CT`;
+    } else if (cell.display) {
+      idleBase = cell.display.replace(/\s*(★进EX2\+|⚡就绪)$/, "") || "—";
+    }
+    return `<span class="cell-idle"${idleTitle}>${esc(idleBase)}${ex2Badge}</span>`;
   }
 
   let selectedTr = null;

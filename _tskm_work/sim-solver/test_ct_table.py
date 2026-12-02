@@ -17,6 +17,7 @@ from ct_table import (
     CtRow,
     build_actual_ct_table,
     build_confidence_gate,
+    build_ex2plus_timeline,
     build_optimal_ct_table,
     compute_minimal_edits,
     export_ct_table_csv,
@@ -429,6 +430,141 @@ class CtTableTests(unittest.TestCase):
             self.assertIn("syncSideBySideRowHeights", html_out)
             self.assertIn("ai-plan-box", html_out)
             self.assertIn("Golden AI 调优", html_out)
+
+    def test_ex2plus_spec_gauge_tracking_timeline_and_rendering(self):
+        # Synthetic battle testing:
+        #   - S0 (EX-only gauge max=2, spec_max_uses=1 -> retires to 0/0 after 1 EX2+ cast)
+        #   - S1 (party EX-count gauge max=6 -> gains ex1*1 + ex2*2 across party casts)
+        ex1 = SimSkill(skill_id=201, name="BaseEX1", cost_ex=100, effects=[SimEffect(effect_type=100, v1=10000, target=2)])
+        ex2 = SimSkill(skill_id=202, name="BaseEX2", cost_ex=180, effects=[SimEffect(effect_type=100, v1=20000, target=2)])
+        ex2_plus = SimSkill(skill_id=203, name="AwakeEX2+", cost_ex=90, effects=[SimEffect(effect_type=100, v1=40000, target=2)])
+
+        u0 = SimUnit(
+            slot=0, is_player=True, unit_id=10, name="限次觉醒角", attr=3, camp=1, role=4,
+            base_atk=4000, crit_rate=100.0, min_wt=5, max_wt=5, charge_wt=5, weight=30, ex_rate=250,
+            ct_pos=0, skills=[ex1, ex2], specific_skills=[ex2_plus],
+            spec_gauge_max=2, spec_ex_only=True, spec_max_uses=1,
+        )
+        u1 = SimUnit(
+            slot=1, is_player=True, unit_id=11, name="全队充能角", attr=4, camp=2, role=1,
+            base_atk=5000, crit_rate=100.0, min_wt=5, max_wt=5, charge_wt=5, weight=30, ex_rate=250,
+            ct_pos=0, skills=[ex1, ex2], specific_skills=[ex2_plus],
+            spec_gauge_max=6, spec_ex_only=False, spec_max_uses=0,
+        )
+        e0 = SimUnit(
+            slot=0, is_player=False, unit_id=900, name="Boss", attr=1, camp=3, role=0,
+            base_atk=1000, crit_rate=0.0, min_wt=30, max_wt=30, charge_wt=10, weight=100, ex_rate=50,
+            is_boss=True, ct_pos=30,
+        )
+        st = BattleState(
+            ct=0, max_ct=25, wave=1, enemy_hp=999_999_999, enemy_max_hp=999_999_999, infinite_hp=True,
+            player_ex=400, allies=[u0, u1], enemies=[e0],
+        )
+
+        # Beat 1 (CT 0): S0 EX1 (+1 personal), S1 EX2 (+2 party) -> S0=1/2, S1=3/6
+        # Beat 2 (CT 5): S0 EX1 (+1 -> 2/2 enters EX2+!), S1 EX2 (+2 -> 6/6 enters EX2+!)
+        # Beat 3 (CT 10): S0 casts EX2+ (retires to 0/0!), S1 holds EX2+ (casts Normal -> unspent!)
+        decs = [
+            ActionDecision(ct=0, kind="ATTACK", leader_slot=0, target_slot=0, ex_choices={0: 1, 1: 2}),
+            ActionDecision(ct=5, kind="ATTACK", leader_slot=0, target_slot=0, ex_choices={0: 1, 1: 2}),
+            ActionDecision(ct=10, kind="ATTACK", leader_slot=0, target_slot=0, ex_choices={0: 2, 1: 0}),
+            ActionDecision(ct=15, kind="ATTACK", leader_slot=0, target_slot=0, ex_choices={0: 1, 1: 0}),
+        ]
+        step_until_player_decision(st)
+        for d in decs:
+            if st.done:
+                break
+            apply_player_decision(st, d, record_details=True)
+            step_until_player_decision(st)
+
+        unames, rows = build_optimal_ct_table(st)
+        self.assertEqual(len(rows), 4)
+        # Beat 3 (CT 10): BOTH units enter EX2+; S0 immediately casts AwakeEX2+, S1 holds EX2+
+        self.assertTrue(rows[2].cells[0].entered_ex2plus)
+        self.assertTrue(rows[2].cells[0].is_awakening_skill)
+        self.assertIn("★进EX2+", rows[2].cells[0].display)
+        self.assertTrue(rows[2].cells[1].entered_ex2plus)
+        self.assertFalse(rows[2].cells[1].is_awakening_skill)
+        self.assertEqual(rows[2].ex2plus_entered_names, ["限次觉醒角", "全队充能角"])
+
+        # Beat 4 (CT 15): S0 retired (spec_gauge_max==0, not ready); S1 still holding EX2+ ready!
+        self.assertEqual(rows[3].cells[0].spec_gauge_max, 0)
+        self.assertFalse(rows[3].cells[0].is_ex2plus_ready)
+        self.assertFalse(rows[3].cells[1].entered_ex2plus)
+        self.assertTrue(rows[3].cells[1].is_ex2plus_ready)
+        self.assertIn("⚡就绪", rows[3].cells[1].display)
+
+        tl = build_ex2plus_timeline(rows, unames, max_ct=25)
+        self.assertEqual(tl["total_entries"], 2)
+        self.assertEqual(tl["total_casts"], 1)
+        self.assertEqual(tl["total_unspent"], 1)
+        self.assertEqual(tl["per_unit"][0]["summary"], "CT10进→CT10放")
+        self.assertEqual(tl["per_unit"][1]["summary"], "CT10进→未释放")
+
+        # Verify Markdown & HTML rendering of EX2+ section
+        fake_report = {
+            "file": "ex2_test.jsonl",
+            "battle_ref": "TEST-EX2-001",
+            "stage_name": "EX2+测试",
+            "objective": "total_war",
+            "mode": "greedy",
+            "pin_until_ct": 0,
+            "force_min_ct": False,
+            "reconcile": {"total_segments": 1, "exact_matches": 1, "approx_matches": 0, "unexplained": 0, "max_cs_py_drift": 0.0, "cs_residual_hp": 0},
+            "calibration": {"tier": "L1", "total_dmg_rel_err": 0.0, "ct_mismatch_count": 0, "ex_mismatch_count": 0, "unmodeled_effects": [], "l1_gate_pass": True},
+            "actual_replay": {"result": "TIME_LIMIT", "steps": 4, "end_ct": 20, "remaining_ct": 5, "total_damage": 1000, "max_turn_damage": 500, "max_single_hit": 500, "overkill": 0, "max_rush": 10, "total_ex_overflow": 0, "total_war_score": 100.0, "timeline": []},
+            "optimal_strategy": {"result": "TIME_LIMIT", "steps": 4, "explored_nodes": 1, "tt_pruned": 0, "beam_width": 8, "robustness": None, "truncated_at_ct": None, "end_ct": 20, "remaining_ct": 5, "total_damage": 1000, "max_turn_damage": 500, "max_single_hit": 500, "overkill": 0, "max_rush": 10, "total_ex_overflow": 0, "total_war_score": 100.0, "score_gain": 0.0, "damage_gain": 0, "timeline": []},
+            "ct_tables": {
+                "unit_names": unames,
+                "max_ct": 25,
+                "actual_total_damage": 1000,
+                "optimal_total_damage": 1000,
+                "actual_rows": [r.to_dict() for r in rows],
+                "optimal_rows": [r.to_dict() for r in rows],
+                "first_divergence": None,
+                "confidence_gate": build_confidence_gate({"total_dmg_rel_err": 0.0, "ct_mismatch_count": 0, "unmodeled_effects": []}).to_dict(),
+                "minimal_edits": [],
+                "ex2plus_timeline": {"actual": tl, "optimal": tl},
+                "compact_optimal_text": render_compact_chart(rows),
+            },
+            "divergences": [],
+            "mistakes": [],
+        }
+        md = render_markdown_report(fake_report)
+        self.assertIn("1B-2. EX2+（觉醒/特化技）进入与释放周期对照", md)
+        self.assertIn("CT10进→CT10放", md)
+        self.assertIn("CT10进→未释放", md)
+        html_out = render_html_report(fake_report)
+        self.assertIn("ex2plus-timeline-box", html_out)
+        self.assertIn("★进EX2+", html_out)
+        self.assertNotIn("http://", html_out)
+        self.assertNotIn("https://", html_out)
+
+    def test_live_0015_ex2plus_18_of_18_exact_parity(self):
+        log_0015 = os.path.normpath(
+            os.path.join(SOLVER_DIR, "..", "..", "BepInEx", "plugins", "TskAnalyzer", "logs", "B-261130-010800-0015.jsonl")
+        )
+        if not os.path.exists(log_0015):
+            self.skipTest("local 0015 log not present")
+        from engine import build_state_from_roster, extract_recorded_ct_streams
+        from reconcile_replay import extract_actual_decisions, load_jsonl, replay_actual_timeline
+        from roster_loader import load_roster_from_events
+
+        evs = load_jsonl(log_0015)
+        unames, act_rows = build_actual_ct_table(evs)
+        init = build_state_from_roster(load_roster_from_events(evs))
+        pb, pr, er = extract_recorded_ct_streams(evs)
+        decs = extract_actual_decisions(evs)
+        sim = replay_actual_timeline(init, decs, pb, "avg", pr, er)
+        _, sim_rows = build_optimal_ct_table(sim, unit_names_override=unames)
+
+        tl_act = build_ex2plus_timeline(act_rows, unames, max_ct=30)
+        tl_sim = build_ex2plus_timeline(sim_rows, unames, max_ct=30)
+        self.assertEqual(tl_act["total_entries"], 18)
+        self.assertEqual(tl_sim["total_entries"], 18)
+        for au, su in zip(tl_act["per_unit"], tl_sim["per_unit"]):
+            self.assertEqual(au["enter_cts"], su["enter_cts"], f"mismatch for {au['unit_name']}")
+            self.assertEqual(au["cast_cts"], su["cast_cts"], f"cast mismatch for {au['unit_name']}")
 
 
 if __name__ == "__main__":
