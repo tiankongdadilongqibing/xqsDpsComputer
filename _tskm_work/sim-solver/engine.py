@@ -1341,10 +1341,9 @@ def _execute_ex_skill(
                     # Apply universal 801 skill-power multiplier (skip pre-scaled v3>=3 multi-hit variants)
                     pow_mult = 1.0 if (et == 101 and ef.v3 >= 3) else eff_pow
                     per_hit_pct = raw_pct * pow_mult * transform_mult
-                    use_exp_crit = actor.crit_rate > 100
                     b = build_brackets(
                         skill_base_pct=per_hit_pct,
-                        is_critical=(crit_p > 0.0) if use_exp_crit else is_crit,
+                        is_critical=(crit_p > 0.0),
                         crit_dmg_buff_pct=actor.crit_dmg_pct(),
                         compatibility=compat,
                         adv_dmg_buff_pct=actor.passive_adv_dmg_pct,
@@ -1358,7 +1357,7 @@ def _execute_ex_skill(
                         event_boost_pct=state.boost_pct,
                         damage_cut_pct=en.damage_cut_pct(actor.attr, actor.camp, rush_before, False, is_crit),
                     )
-                    if use_exp_crit and 0.0 < crit_p < 1.0:
+                    if 0.0 < crit_p < 1.0:
                         b.B = crit_p * b.B + (1.0 - crit_p) * 1.0
                     dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
                     total_dmg += dmg
@@ -1655,10 +1654,9 @@ def apply_player_decision(
         state.max_rush = max(state.max_rush, state.player_rush)
         crit_p = actor.crit_rate_total() / 100.0
         is_crit = crit_p >= 0.5
-        use_exp_crit = actor.crit_rate > 100
         b = build_brackets(
             skill_base_pct=100.0,
-            is_critical=(crit_p > 0.0) if use_exp_crit else is_crit,
+            is_critical=(crit_p > 0.0),
             crit_dmg_buff_pct=actor.crit_dmg_pct(),
             compatibility=compat,
             adv_dmg_buff_pct=actor.passive_adv_dmg_pct,
@@ -1672,7 +1670,7 @@ def apply_player_decision(
             event_boost_pct=state.boost_pct,
             damage_cut_pct=target.damage_cut_pct(actor.attr, actor.camp, rush_before, False, is_crit),
         )
-        if use_exp_crit and 0.0 < crit_p < 1.0:
+        if 0.0 < crit_p < 1.0:
             b.B = crit_p * b.B + (1.0 - crit_p) * 1.0
         norm_dmg = compute_damage(actor.battle_atk(), b, EXPECTED_ROLL)
         turn_dmg += norm_dmg

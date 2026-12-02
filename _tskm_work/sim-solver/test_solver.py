@@ -52,7 +52,7 @@ def build_golden_suboptimal_battle_jsonl(path: str) -> None:
         "allies": [
             {
                 "slot": 0, "is_player": True, "unit_id": 1001, "name": "SupportA",
-                "attr": 4, "role": 2, "atk": 4000, "crit": 60,
+                "attr": 4, "role": 2, "atk": 4000, "crit": 100,
                 "min_wt": 10, "max_wt": 12, "init_min_wt": 12, "charge_wt": 10, "weight": 30, "ex_rate": 50,
                 "skills": [
                     {
@@ -73,7 +73,7 @@ def build_golden_suboptimal_battle_jsonl(path: str) -> None:
             },
             {
                 "slot": 1, "is_player": True, "unit_id": 1002, "name": "CarryB",
-                "attr": 4, "role": 1, "atk": 8000, "crit": 80,
+                "attr": 4, "role": 1, "atk": 8000, "crit": 100,
                 "min_wt": 12, "max_wt": 14, "init_min_wt": 15, "charge_wt": 9, "weight": 30, "ex_rate": 40,
                 "skills": [
                     {

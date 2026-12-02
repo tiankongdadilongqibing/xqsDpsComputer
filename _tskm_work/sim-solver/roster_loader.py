@@ -298,7 +298,7 @@ def load_roster_from_events(events: List[dict]) -> LoadedRoster:
             atk_kind=int(raw.get("atk_kind", 0) or 0),
             hp=int(raw.get("hp", 0) or 0),
             attack=atk,
-            critical=int(raw.get("crit", 20) or 20),
+            critical=int(raw["crit"]) if raw.get("crit") is not None else 20,
             min_wt=min_wt,
             max_wt=max_wt,
             init_min_wt=init_min,

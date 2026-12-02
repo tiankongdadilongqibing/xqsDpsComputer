@@ -715,6 +715,14 @@ class CtTableTests(unittest.TestCase):
         self.assertFalse(u0.is_awakening)
         self.assertFalse(u0.has_transform())
 
+        # Universal continuous expected crit works even when base crit_rate <= 100 (e.g. 0% base + 50% buff -> B=1.25)
+        u_low = SimUnit(slot=0, is_player=True, unit_id=99, name="ZeroCritBase", attr=1, camp=1, role=1, base_atk=5000, crit_rate=0, ct_pos=0)
+        u_low.add_buff(301, 50.0, 10)
+        e_dummy = SimUnit(slot=0, is_player=False, unit_id=900, name="Dummy", attr=1, camp=3, role=0, base_atk=100, ct_pos=20)
+        st_c = BattleState(ct=0, max_ct=10, wave=1, enemy_hp=1_000_000, enemy_max_hp=1_000_000, allies=[u_low], enemies=[e_dummy])
+        apply_player_decision(st_c, ActionDecision(ct=0, kind="ATTACK", leader_slot=0, target_slot=0, ex_choices={0: 0}), record_details=True)
+        self.assertAlmostEqual(st_c.history[0].segments[0].brackets["B"], 1.25, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
