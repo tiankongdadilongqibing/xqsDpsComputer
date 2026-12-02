@@ -267,6 +267,10 @@ class MinimalEdit:
     score_gain: float
     new_total_damage: int
     new_total_war_score: float
+    tail_skipped_ex_steps: int = 0
+    tail_ct_drift_steps: int = 0
+    tail_affected_cts: List[int] = field(default_factory=list)
+    tail_warning: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -280,6 +284,10 @@ class MinimalEdit:
             "score_gain": self.score_gain,
             "new_total_damage": self.new_total_damage,
             "new_total_war_score": self.new_total_war_score,
+            "tail_skipped_ex_steps": self.tail_skipped_ex_steps,
+            "tail_ct_drift_steps": self.tail_ct_drift_steps,
+            "tail_affected_cts": list(self.tail_affected_cts),
+            "tail_warning": self.tail_warning,
         }
 
 
@@ -805,7 +813,7 @@ def build_actual_ct_table(events: List[dict]) -> Tuple[List[str], List[CtRow]]:
                     b["kind"] == "CHARGE"
                     or um.get("fastest_ct_lock", False)
                     or (r_min == r_max)
-                    or (rc is not None and rc <= 5)
+                    or (rc == 1)
                 )
                 cell = CtCell(
                     slot=sl,
@@ -994,7 +1002,7 @@ def build_optimal_ct_table(
                     is_locked = bool(
                         dec.kind == "CHARGE"
                         or (u_obj and (u_obj.fastest_ct_lock or u_obj.min_wt >= u_obj.max_wt))
-                        or (rc is not None and rc <= 5)
+                        or (rc is not None and rc == 1)
                     )
 
                 cell = CtCell(
@@ -1314,7 +1322,7 @@ def compute_minimal_edits(
         recorded_enemy_return_cts=recorded_enemy_return_cts,
     )
 
-    candidates: List[Tuple[tuple, MinimalEdit]] = []
+    candidates: List[Tuple[tuple, MinimalEdit, BattleState, ActionDecision, int]] = []
 
     def _rollout_from(
         pre_st: BattleState,
@@ -1358,6 +1366,97 @@ def compute_minimal_edits(
             )
         return sim
 
+    def _audit_tail_mismatches(
+        pre_st: BattleState,
+        mod_dec: ActionDecision,
+        step_idx: int,
+        keep_tail_ret: bool = True,
+    ) -> Tuple[int, int, List[int], str]:
+        """Replay the picked counterfactual edit with record_details=True to detect EX skips & tail CT/arrival drift."""
+        sim = pre_st.clone()
+        skipped_ex_steps = 0
+        ct_drift_steps = 0
+        affected_cts: List[int] = []
+
+        def _mark_ct(ct_val: int) -> None:
+            if ct_val not in affected_cts:
+                affected_cts.append(ct_val)
+
+        # Audit edited step itself (e.g. EX shortage on the edited beat)
+        apply_player_decision(
+            sim,
+            mod_dec,
+            recorded_base_cts=recorded_base_cts,
+            base_ct_mode=base_ct_mode,
+            recorded_return_cts=recorded_return_cts if keep_tail_ret else None,
+            record_details=True,
+        )
+        if sim.history:
+            h0 = sim.history[-1]
+            want0 = {sl: int(v) for sl, v in (mod_dec.ex_choices or {}).items() if int(v) in (1, 2)}
+            fired0 = {sl: int(info["ex_index"]) for sl, info in (h0.ex_skills_used or {}).items()}
+            if any(fired0.get(sl) != ex_i for sl, ex_i in want0.items()):
+                skipped_ex_steps += 1
+                _mark_ct(int(h0.ct))
+
+        step_until_player_decision(
+            sim,
+            base_ct_mode=base_ct_mode,
+            recorded_enemy_return_cts=recorded_enemy_return_cts,
+        )
+
+        # Audit every subsequent reused actual tail step
+        for tail_dec in actual_decisions[step_idx + 1:]:
+            if sim.done:
+                ct_drift_steps += 1
+                _mark_ct(int(tail_dec.ct))
+                continue
+            arrived_slots = {u.slot for u in sim.arrived_allies()}
+            want_t = {sl: int(v) for sl, v in (tail_dec.ex_choices or {}).items() if int(v) in (1, 2)}
+            ct_drifted = bool(
+                (tail_dec.ct > 0 and sim.ct != tail_dec.ct)
+                or (tail_dec.kind == "ATTACK" and any(sl not in arrived_slots for sl in want_t))
+            )
+            if ct_drifted:
+                ct_drift_steps += 1
+                _mark_ct(int(sim.ct if sim.ct > 0 else tail_dec.ct))
+
+            clean_tail = _clone_decision(tail_dec, keep_recorded_return=keep_tail_ret)
+            clean_tail.ex_skill_ids.clear()
+            clean_tail.ex_skill_names.clear()
+            clean_tail.ex_costs.clear()
+            apply_player_decision(
+                sim,
+                clean_tail,
+                recorded_base_cts=recorded_base_cts,
+                base_ct_mode=base_ct_mode,
+                recorded_return_cts=recorded_return_cts if keep_tail_ret else None,
+                record_details=True,
+            )
+            if sim.history:
+                ht = sim.history[-1]
+                fired_t = {sl: int(info["ex_index"]) for sl, info in (ht.ex_skills_used or {}).items()}
+                if any(fired_t.get(sl) != ex_i for sl, ex_i in want_t.items()):
+                    skipped_ex_steps += 1
+                    _mark_ct(int(ht.ct))
+            step_until_player_decision(
+                sim,
+                base_ct_mode=base_ct_mode,
+                recorded_enemy_return_cts=recorded_enemy_return_cts,
+            )
+
+        affected_cts.sort()
+        if skipped_ex_steps == 0 and ct_drift_steps == 0:
+            return 0, 0, [], ""
+        parts = []
+        if skipped_ex_steps > 0:
+            parts.append(f"{skipped_ex_steps} 拍 EX 降级/跳过")
+        if ct_drift_steps > 0:
+            parts.append(f"{ct_drift_steps} 拍到线/CT 偏移")
+        ct_preview = ", ".join(f"CT {c}" for c in affected_cts[:4]) + (" 等" if len(affected_cts) > 4 else "")
+        warn = f"连带影响 {'、'.join(parts)}（{ct_preview}）"
+        return skipped_ex_steps, ct_drift_steps, affected_cts, warn
+
     ex_lbl = {0: "普攻", 1: "EX1", 2: "EX2"}
 
     for idx, dec in enumerate(actual_decisions):
@@ -1396,6 +1495,9 @@ def compute_minimal_edits(
                                     new_total_damage=int(sim.total_player_damage),
                                     new_total_war_score=round(float(sim.total_war_score()), 2),
                                 ),
+                                prefix_state.clone(),
+                                mod,
+                                idx,
                             )
                         )
 
@@ -1439,6 +1541,9 @@ def compute_minimal_edits(
                                     new_total_damage=int(sim.total_player_damage),
                                     new_total_war_score=round(float(sim.total_war_score()), 2),
                                 ),
+                                prefix_state.clone(),
+                                mod,
+                                idx,
                             )
                         )
 
@@ -1467,6 +1572,9 @@ def compute_minimal_edits(
                                     new_total_damage=int(sim.total_player_damage),
                                     new_total_war_score=round(float(sim.total_war_score()), 2),
                                 ),
+                                prefix_state.clone(),
+                                mod,
+                                idx,
                             )
                         )
                 elif not dec.sister_triggers:
@@ -1494,6 +1602,9 @@ def compute_minimal_edits(
                                         new_total_damage=int(sim.total_player_damage),
                                         new_total_war_score=round(float(sim.total_war_score()), 2),
                                     ),
+                                    prefix_state.clone(),
+                                    mod,
+                                    idx,
                                 )
                             )
 
@@ -1512,14 +1623,19 @@ def compute_minimal_edits(
             recorded_enemy_return_cts=recorded_enemy_return_cts,
         )
 
-    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    candidates.sort(key=lambda item: item[0], reverse=True)
     picked: List[MinimalEdit] = []
     seen_keys = set()
-    for _rk, ed in candidates:
+    for _rk, ed, pre_st_snap, mod_dec, step_i in candidates:
         dedup = (ed.ct, ed.edit_type)
         if dedup in seen_keys:
             continue
         seen_keys.add(dedup)
+        sk_ex, ct_dr, aff_cts, twarn = _audit_tail_mismatches(pre_st_snap, mod_dec, step_i, keep_tail_ret=True)
+        ed.tail_skipped_ex_steps = sk_ex
+        ed.tail_ct_drift_steps = ct_dr
+        ed.tail_affected_cts = aff_cts
+        ed.tail_warning = twarn
         ed.rank = len(picked) + 1
         picked.append(ed)
         if len(picked) >= top_k:

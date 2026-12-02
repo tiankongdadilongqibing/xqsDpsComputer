@@ -562,10 +562,16 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 
   let editHtml = `<div class="card-box"><h3>🎯 最小改动提分 Top-3（沿实战轴仅改单步）</h3>`;
   if (minEdits.length) {
-    editHtml += minEdits.map(ed =>
-      `<div class="edit-item"><div><strong>#${ed.rank}</strong> <span class="badge warn" style="margin-left:2px;">CT ${ed.ct}</span> ${esc(ed.description)}</div>` +
-      `<div style="white-space:nowrap;"><span class="pos" style="font-weight:700;">+${fmtShort(ed.damage_gain)}</span> <span style="color:var(--muted);">(${ed.score_gain >= 0 ? '+' : ''}${Number(ed.score_gain||0).toFixed(1)}分)</span></div></div>`
-    ).join("");
+    editHtml += minEdits.map(ed => {
+      const dg = Number(ed.damage_gain || 0);
+      const dgCls = dg >= 0 ? "pos" : "neg";
+      const dgTxt = `${dg >= 0 ? '+' : ''}${fmtShort(dg)}`;
+      const tailHtml = ed.tail_warning
+        ? `<div style="margin-top:3px;font-size:11px;color:var(--orange);">⚠ ${esc(ed.tail_warning)}</div>`
+        : `<div style="margin-top:2px;font-size:11px;color:var(--green);">✅ 尾部沿用无连带失配</div>`;
+      return `<div class="edit-item"><div><strong>#${ed.rank}</strong> <span class="badge warn" style="margin-left:2px;">CT ${ed.ct}</span> ${esc(ed.description)}${tailHtml}</div>` +
+        `<div style="white-space:nowrap;"><span class="${dgCls}" style="font-weight:700;">${dgTxt}</span> <span style="color:var(--muted);">(${ed.score_gain >= 0 ? '+' : ''}${Number(ed.score_gain||0).toFixed(1)}分)</span></div></div>`;
+    }).join("");
   } else {
     editHtml += `<div class="empty">当前未检出更高收益的单步局部改动。</div>`;
   }

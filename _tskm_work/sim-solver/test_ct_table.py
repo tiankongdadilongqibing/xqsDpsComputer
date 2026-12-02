@@ -566,6 +566,89 @@ class CtTableTests(unittest.TestCase):
             self.assertEqual(au["enter_cts"], su["enter_cts"], f"mismatch for {au['unit_name']}")
             self.assertEqual(au["cast_cts"], su["cast_cts"], f"cast mismatch for {au['unit_name']}")
 
+    def test_review_fixes_5ct_lock_safe_budget_and_tail_mismatch(self):
+        import logging
+
+        # 1. Non-3005 unit with reduced CT range 5~7 rolling lucky 5 must NOT be mislabeled locked!
+        events_lucky5 = [
+            {
+                "type": "battle_start",
+                "battle_ref": "TEST-LUCKY5",
+                "time_limit_ct": 20,
+                "player_init_ex": 200,
+                "allies": [
+                    {
+                        "slot": 0, "is_player": True, "unit_id": 2001, "name": "随机5至7",
+                        "attr": 1, "camp": 1, "role": 1, "hp": 5000, "atk": 3000, "crit": 500,
+                        "min_wt": 10, "max_wt": 14, "charge_wt": 10, "weight": 30, "ex_rate": 150,
+                        "skills": [],
+                    },
+                    {
+                        "slot": 1, "is_player": True, "unit_id": 2002, "name": "真锁定5",
+                        "attr": 1, "camp": 1, "role": 1, "hp": 5000, "atk": 3000, "crit": 500,
+                        "min_wt": 10, "max_wt": 14, "charge_wt": 10, "weight": 30, "ex_rate": 150,
+                        "skills": [],
+                    },
+                ],
+            },
+            {
+                "type": "tick_snapshot", "ct": 1, "wave": 1, "ally_ex": 200, "rush": 0,
+                "units": [
+                    # S0 has 50% CT reduction -> range 5~7 (NOT locked even when rolling 5!)
+                    {"slot": 0, "is_player": True, "ct_pos": 0, "arrive": True, "min_wt": 5, "max_wt": 7, "buffs": [{"type": 302, "val": 5000, "rem_ct": 10}]},
+                    # S1 has 70% CT reduction -> range 5~5 (genuinely locked at 5!)
+                    {"slot": 1, "is_player": True, "ct_pos": 0, "arrive": True, "min_wt": 5, "max_wt": 5, "buffs": [{"type": 302, "val": 7000, "rem_ct": 10}]},
+                ],
+            },
+            {"type": "action_commit", "seq": 1, "ct": 1, "wave": 1, "is_player": True, "command": "Attack", "leader_slot": 0, "target_slot": 0, "actors": [0, 1], "return_ct": [5, 5], "player_ex_before": 200},
+        ]
+        _, rows_l5 = build_actual_ct_table(events_lucky5)
+        self.assertEqual(len(rows_l5), 1)
+        c0, c1 = rows_l5[0].cells[0], rows_l5[0].cells[1]
+        self.assertEqual(c0.return_ct, 5)
+        self.assertFalse(c0.is_ct_locked)
+        self.assertNotIn("🔒", c0.display)
+        self.assertIn("5~7", c0.display)
+        self.assertTrue(c1.is_ct_locked)
+        self.assertIn("🔒", c1.display)
+
+        # 2. mode="safe" with time_budget_ms runs reduced rerank when budget remains, and logs warning when exhausted
+        init = _make_mini_battle_state()
+        res_safe_budget = run_beam_search(init, objective="total_war", beam_width=6, max_decisions=6, mode="safe", time_budget_ms=2000.0)
+        self.assertIn(res_safe_budget.safe_rerank_status, ("applied_reduced", "single_candidate"))
+
+        with self.assertLogs("beam_search", level=logging.WARNING) as cm:
+            res_safe_tiny = run_beam_search(init, objective="total_war", beam_width=12, max_decisions=10, mode="safe", time_budget_ms=5.0)
+        self.assertEqual(res_safe_tiny.safe_rerank_status, "skipped_budget")
+        self.assertTrue(any("time_budget_ms" in msg for msg in cm.output))
+
+        # 3. compute_minimal_edits records tail EX degradation when an early EX upgrade starves a later EX beat
+        st_ex = _make_mini_battle_state()
+        st_ex.sisters = []
+        st_ex.player_ex = 150
+        for u in st_ex.allies:
+            u.ex_rate = 100
+        # Actual: CT0 S1 Normal (150+26+26=202), CT3 S2 EX2 (202+26=228>=200, fires!).
+        # Editing CT0 S1 Normal -> EX2 (200 EX) gives higher damage (Dark 1.5x 7000 ATK), but leaves 2+26=28 EX -> starves CT3 S2 EX2!
+        decs_starve = [
+            ActionDecision(ct=0, kind="ATTACK", leader_slot=1, target_slot=0, ex_choices={0: 0, 1: 0}),
+            ActionDecision(ct=3, kind="ATTACK", leader_slot=2, target_slot=0, ex_choices={2: 2}),
+        ]
+        rep_starve = st_ex.clone()
+        step_until_player_decision(rep_starve)
+        for d in decs_starve:
+            if rep_starve.done:
+                break
+            apply_player_decision(rep_starve, d, record_details=True)
+            step_until_player_decision(rep_starve)
+
+        edits = compute_minimal_edits(st_ex, decs_starve, rep_starve, objective="total_war", top_k=3)
+        ex_edits = [e for e in edits if e.edit_type == "EX_CHANGE" and e.ct == 0]
+        self.assertTrue(ex_edits, "expected CT0 EX_CHANGE minimal edit")
+        self.assertGreaterEqual(ex_edits[0].tail_skipped_ex_steps, 1)
+        self.assertIn(3, ex_edits[0].tail_affected_cts)
+        self.assertIn("EX 降级/跳过", ex_edits[0].tail_warning)
+
 
 if __name__ == "__main__":
     unittest.main()

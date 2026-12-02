@@ -9,10 +9,13 @@ Supports:
 
 from __future__ import annotations
 
+import logging
 import random
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 from engine import (
     ActionDecision,
@@ -35,6 +38,7 @@ class BeamSearchResult:
     truncated_at_ct: Optional[int] = None
     mode: str = "greedy"
     pin_until_ct: int = 0
+    safe_rerank_status: str = ""
 
 
 def evaluate_state(state: BattleState, objective: str) -> float:
@@ -507,7 +511,12 @@ def run_beam_search(
     mode: str = "greedy",
 ) -> BeamSearchResult:
     t0 = time.perf_counter()
-    deadline = (t0 + time_budget_ms / 1000.0) if time_budget_ms is not None and time_budget_ms > 0 else None
+    hard_deadline = (t0 + time_budget_ms / 1000.0) if time_budget_ms is not None and time_budget_ms > 0 else None
+    if hard_deadline is not None and mode == "safe" and time_budget_ms is not None and time_budget_ms >= 80.0:
+        # Reserve 20% of time_budget_ms so --mode safe can still execute a reduced-trial robustness re-rank
+        deadline = t0 + (time_budget_ms * 0.8) / 1000.0
+    else:
+        deadline = hard_deadline
 
     root = initial_state.clone()
     if horizon_ct is not None and horizon_ct > 0:
@@ -723,41 +732,70 @@ def run_beam_search(
     all_candidates.sort(key=lambda s: evaluate_state(s, objective), reverse=True)
     best = all_candidates[0] if all_candidates else root
 
-    # Safe mode (--mode safe): re-rank top candidates by P10 floor & pass_rate under random baseCT rolls
-    if mode == "safe" and time_budget_ms is None and len(all_candidates) > 1:
-        safe_pool: List[BattleState] = []
-        seen_plans = set()
-        for cand in all_candidates:
-            plan_key = tuple(
-                (h.ct, h.decision.kind, h.decision.leader_slot, tuple(sorted(h.decision.ex_choices.items())))
-                for h in cand.history
-            )
-            if plan_key in seen_plans:
-                continue
-            seen_plans.add(plan_key)
-            safe_pool.append(cand)
-            if len(safe_pool) >= 6:
-                break
-        if len(safe_pool) > 1:
-            best_safe_key = None
-            best_safe_st = best
-            for cand in safe_pool:
-                rob = evaluate_plan_robustness(
-                    initial_state,
-                    [h.decision for h in cand.history],
-                    objective=objective,
-                    trials=12,
+    # Safe mode (--mode safe): re-rank top candidates by P10 floor & pass_rate under random baseCT rolls.
+    # When time_budget_ms is set, adaptively shrink pool/trials within remaining budget, or log an explicit warning if exhausted.
+    safe_rerank_status = ""
+    if mode == "safe":
+        if len(all_candidates) <= 1:
+            safe_rerank_status = "single_candidate"
+        else:
+            rem_ms = ((hard_deadline - time.perf_counter()) * 1000.0) if hard_deadline is not None else None
+            if rem_ms is not None and rem_ms < 15.0:
+                safe_rerank_status = "skipped_budget"
+                logger.warning(
+                    "mode='safe' robustness re-rank skipped: time_budget_ms=%.1fms exhausted (remaining=%.1fms).",
+                    float(time_budget_ms or 0.0),
+                    rem_ms,
                 )
-                key = (
-                    1 if rob["pass_rate_pct"] >= 70.0 else 0,
-                    rob["pass_rate_pct"],
-                    rob["dmg_p10"],
-                    evaluate_state(cand, objective),
-                )
-                if best_safe_key is None or key > best_safe_key:
-                    best_safe_key = key
-                    best_safe_st = cand
-            best = best_safe_st
+            else:
+                if rem_ms is None:
+                    pool_limit, safe_trials = 6, 12
+                elif rem_ms < 80.0:
+                    pool_limit, safe_trials = 3, 4
+                else:
+                    pool_limit, safe_trials = 4, 6
+
+                safe_pool: List[BattleState] = []
+                seen_plans = set()
+                for cand in all_candidates:
+                    plan_key = tuple(
+                        (h.ct, h.decision.kind, h.decision.leader_slot, tuple(sorted(h.decision.ex_choices.items())))
+                        for h in cand.history
+                    )
+                    if plan_key in seen_plans:
+                        continue
+                    seen_plans.add(plan_key)
+                    safe_pool.append(cand)
+                    if len(safe_pool) >= pool_limit:
+                        break
+
+                if len(safe_pool) <= 1:
+                    safe_rerank_status = "single_candidate"
+                else:
+                    best_safe_key = None
+                    best_safe_st = best
+                    evaluated_cnt = 0
+                    for cand in safe_pool:
+                        if hard_deadline is not None and evaluated_cnt >= 2 and time.perf_counter() >= hard_deadline:
+                            break
+                        rob = evaluate_plan_robustness(
+                            initial_state,
+                            [h.decision for h in cand.history],
+                            objective=objective,
+                            trials=safe_trials,
+                        )
+                        evaluated_cnt += 1
+                        key = (
+                            1 if rob["pass_rate_pct"] >= 70.0 else 0,
+                            rob["pass_rate_pct"],
+                            rob["dmg_p10"],
+                            evaluate_state(cand, objective),
+                        )
+                        if best_safe_key is None or key > best_safe_key:
+                            best_safe_key = key
+                            best_safe_st = cand
+                    best = best_safe_st
+                    safe_rerank_status = "applied" if rem_ms is None else "applied_reduced"
 
     truncated_at_ct: Optional[int] = None
     if best is not None and not best.done and len(best.history) >= max_decisions:
@@ -798,6 +836,7 @@ def run_beam_search(
         truncated_at_ct=truncated_at_ct,
         mode=mode,
         pin_until_ct=pin_until_ct,
+        safe_rerank_status=safe_rerank_status,
     )
 
 

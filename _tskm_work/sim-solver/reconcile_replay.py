@@ -431,6 +431,7 @@ def analyze_battle_file(
         explored_nodes = beam_res.explored_nodes
         tt_pruned = beam_res.tt_pruned
         eff_beam_w = beam_res.beam_width
+        safe_rerank_status = beam_res.safe_rerank_status
 
         # Optional AI / Analyst post-search adjustment plan (--plan or auto-discovered plans/<battle_ref>_plan.json)
         plan_adjustment: Optional[dict] = None
@@ -467,6 +468,7 @@ def analyze_battle_file(
         explored_nodes = 0
         tt_pruned = 0
         eff_beam_w = 0
+        safe_rerank_status = ""
         robustness = None
         plan_adjustment = None
 
@@ -572,6 +574,7 @@ def analyze_battle_file(
             "explored_nodes": explored_nodes,
             "tt_pruned": tt_pruned,
             "beam_width": eff_beam_w,
+            "safe_rerank_status": safe_rerank_status,
             "robustness": robustness,
             "truncated_at_ct": truncated_at_ct,
             "end_ct": opt.ct,
@@ -752,12 +755,14 @@ def render_markdown_report(report: dict) -> str:
             lines.extend([
                 "### 最小改动提分 Top-3（沿实战轴仅改单步，立即可照抄）",
                 "",
-                "| 排名 | CT | 改动类型 | 单步改动建议 | 预计伤害提升 | 预计总力战分差 |",
-                "| ---: | ---: | :--- | :--- | ---: | ---: |",
+                "| 排名 | CT | 改动类型 | 单步改动建议 | 预计伤害提升 | 预计总力战分差 | 尾部沿用检查 |",
+                "| ---: | ---: | :--- | :--- | ---: | ---: | :--- |",
             ])
             for ed in minimal_edits:
+                tw = str(ed.get("tail_warning") or "").strip()
+                tail_col = f"⚠ {tw}" if tw else "✅ 无连带失配"
                 lines.append(
-                    f"| #{ed['rank']} | CT {ed['ct']} | `{ed['edit_type']}` | {ed['description']} | {ed['damage_gain']:+,} | {ed['score_gain']:+,.1f} |"
+                    f"| #{ed['rank']} | CT {ed['ct']} | `{ed['edit_type']}` | {ed['description']} | {ed['damage_gain']:+,} | {ed['score_gain']:+,.1f} | {tail_col} |"
                 )
             lines.append("")
 
